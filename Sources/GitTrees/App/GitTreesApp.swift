@@ -249,6 +249,8 @@ final class AppDelegate: NSObject, NSApplicationDelegate {
 @MainActor
 @Observable
 final class AppCommands {
+    var showingDashboard = false
+    var dashboardRefresh = 0
     var openRepositoryRequested = false
     var newWorktreeRequested = false
     var newWorkspaceRequested = false
@@ -348,9 +350,12 @@ private struct GitTreesCommands: Commands {
         }
 
         CommandGroup(after: .toolbar) {
-            Button("Refresh") { service?.refresh() }
+            Button("Refresh") {
+                if commands?.showingDashboard == true { commands?.dashboardRefresh += 1 }
+                else { service?.refresh() }
+            }
                 .keyboardShortcut("r", modifiers: .command)
-                .disabled(service?.repository == nil)
+                .disabled(service?.repository == nil && commands?.showingDashboard != true)
         }
 
         CommandGroup(after: .sidebar) {

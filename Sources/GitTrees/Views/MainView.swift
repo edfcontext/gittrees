@@ -68,7 +68,10 @@ struct MainView: View {
         .navigationTitle(service.repository?.name ?? "GitTrees")
         .toolbar { toolbarContent }
         .task { await restoreIfNeeded() }
-        .onChange(of: selection) { _, newValue in applySelection(newValue) }
+        .onChange(of: selection) { _, newValue in
+            if newValue != nil { commands.showingDashboard = false }
+            applySelection(newValue)
+        }
         .onChange(of: service.selectedWorktreePath) { _, newValue in
             // Keep the sidebar in step when the selection is changed elsewhere, such as
             // after removing a worktree or creating one.
@@ -208,7 +211,19 @@ struct MainView: View {
 
     @ViewBuilder
     private var detail: some View {
-        if service.repository == nil {
+        if commands.showingDashboard {
+            DashboardView { path in
+                if service.repository?.mainWorktreePath.standardizedFileURL.resolvingSymlinksInPath() == path {
+                    commands.showingDashboard = false
+                } else {
+                    let opensHere = service.repository == nil
+                    Task {
+                        await openRepository(at: path)
+                        if opensHere && service.repository != nil { commands.showingDashboard = false }
+                    }
+                }
+            }
+        } else if service.repository == nil {
             NoRepositoryView(
                 onOpen: { showingOpenPanel = true },
                 onNewWorkspace: { activeSheet = .newWorkspace }
@@ -259,6 +274,16 @@ struct MainView: View {
             .help("Open Repository (⌘O)")
         }
 
+        ToolbarItem(placement: .principal) {
+            @Bindable var commands = commands
+            Picker("View", selection: $commands.showingDashboard) {
+                Text("Repository").tag(false)
+                Text("Dashboard").tag(true)
+            }
+            .pickerStyle(.segmented)
+            .labelsHidden()
+        }
+
         ToolbarItemGroup {
             if service.activeOperation != nil || service.isRefreshing {
                 ProgressView()
@@ -267,12 +292,13 @@ struct MainView: View {
             }
 
             Button {
-                service.refresh()
+                if commands.showingDashboard { commands.dashboardRefresh += 1 }
+                else { service.refresh() }
             } label: {
                 Label("Refresh", systemImage: "arrow.clockwise")
             }
             .help("Refresh (⌘R)")
-            .disabled(service.repository == nil)
+            .disabled(service.repository == nil && !commands.showingDashboard)
 
             Button {
                 activeSheet = .newWorktree(movingChanges: false)
