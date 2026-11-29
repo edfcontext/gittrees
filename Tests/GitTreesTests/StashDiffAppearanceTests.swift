@@ -35,7 +35,7 @@ struct StashDiffAppearanceTests {
         #expect(thirdPage.text == third)
         #expect(thirdPage.nextCursor == nil)
         #expect(Data((preamblePage.text + firstPage.text + secondPage.text + thirdPage.text).utf8) == patch)
-        let renderedPreamble = MonospacedTextView.attributed(preamblePage.text)
+        let renderedPreamble = MonospacedTextView.attributed(preamblePage.text, style: .patch)
         #expect(renderedPreamble.attribute(.foregroundColor, at: 0, effectiveRange: nil) as? NSColor
             == .secondaryLabelColor)
 
@@ -43,14 +43,14 @@ struct StashDiffAppearanceTests {
         let previousPage = try await preview.page(startingAt: try #require(firstPage.nextCursor))
         for page in [firstPage, secondPage, thirdPage, previousPage] {
             let rendered = MonospacedTextView.attributed(
-                page.text, continuationPrefix: page.continuationPrefix, initialHunk: page.initialHunk
+                page.text, style: .patch, continuationPrefix: page.continuationPrefix, initialHunk: page.initialHunk
             )
             #expect(rendered.attribute(.foregroundColor, at: 0, effectiveRange: nil) as? NSColor == colour)
             #expect(rendered.attribute(.backgroundColor, at: 0, effectiveRange: nil) as? NSColor
                 == colour.withAlphaComponent(0.08))
         }
         let rendered = MonospacedTextView.attributed(
-            thirdPage.text, continuationPrefix: thirdPage.continuationPrefix,
+            thirdPage.text, style: .patch, continuationPrefix: thirdPage.continuationPrefix,
             initialHunk: thirdPage.initialHunk
         )
         #expect(rendered.attribute(.foregroundColor, at: fragment.utf16.count, effectiveRange: nil) as? NSColor

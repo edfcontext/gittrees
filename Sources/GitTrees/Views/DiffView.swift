@@ -3,11 +3,9 @@ import GitTreesCore
 import SwiftUI
 
 /// The diff pane for the selected file.
-///
-/// This is a readable unified diff, not a merge editor: hunk and line staging are
-/// deliberately out of scope, so the view only has to render what Git prints.
 struct DiffView: View {
     @Environment(RepositoryService.self) private var service
+    @Binding var showsContext: Bool
 
     @State private var text: String = ""
     @State private var isLoading = false
@@ -29,7 +27,9 @@ struct DiffView: View {
         }
         .frame(maxWidth: .infinity, maxHeight: .infinity)
         .background(GitTreesUI.editorBackground)
-        .task(id: reloadKey) { await reload() }
+        .task(id: showingComparison ? nil : reloadKey) {
+            if !showingComparison { await reload() }
+        }
         .sheet(item: $conflictRequest) { request in
             ConflictSuggestionSheet(worktree: request.worktree, path: request.path)
         }
@@ -57,6 +57,10 @@ struct DiffView: View {
 
                 Spacer(minLength: 0)
 
+                if !file.isConflicted && !file.isSubmodule {
+                    FileComparisonToggle(isOn: $showsContext)
+                }
+
                 if file.isConflicted, let worktree = service.selectedWorktree {
                     Button("Suggest Resolution…", systemImage: "sparkles") {
                         conflictRequest = ConflictRequest(worktree: worktree, path: file.path)
@@ -79,7 +83,7 @@ struct DiffView: View {
                 .controlSize(.small)
                 .disabled(!file.hasStagedChanges || !file.hasUnstagedChanges)
 
-                if isLoading {
+                if isLoading && !showingComparison {
                     ProgressView().controlSize(.small).scaleEffect(0.6)
                 }
             } else {
@@ -97,6 +101,11 @@ struct DiffView: View {
     /// Rows selected in Changes. More than one means there is no single diff to show.
     private var selectionCount: Int { service.selectedFileKeys.count }
 
+    private var showingComparison: Bool {
+        guard showsContext, let file = service.selectedFile else { return false }
+        return !file.isConflicted && !file.isSubmodule
+    }
+
     @ViewBuilder
     private var content: some View {
         if selectionCount > 1 {
@@ -107,6 +116,12 @@ struct DiffView: View {
                 systemImage: "doc.on.doc",
                 description: Text("Right-click to stage, unstage or ignore them together, or select one file to see its diff.")
             )
+        } else if showingComparison, let file = service.selectedFile {
+            let staged = service.showingStagedDiff
+            FileComparisonView(revision: service.worktreeStatusRevision) {
+                try await service.compareInContext(for: file, staged: staged)
+            }
+            .id(reloadKey)
         } else if service.selectedFile == nil {
             ContentUnavailableView(
                 "No File Selected",
@@ -148,16 +163,21 @@ struct DiffView: View {
         guard let file = service.selectedFile else {
             text = ""
             loadError = nil
+            isLoading = false
             return
         }
         isLoading = true
+        text = ""
         loadError = nil
-        defer { isLoading = false }
+        defer {
+            if !Task.isCancelled { isLoading = false }
+        }
         do {
-            text = try await service.diff(for: file, staged: service.showingStagedDiff)
-        } catch is CancellationError {
-            return
+            let loaded = try await service.diff(for: file, staged: service.showingStagedDiff)
+            guard !Task.isCancelled else { return }
+            text = loaded
         } catch {
+            guard !Task.isCancelled else { return }
             text = ""
             loadError = error.localizedDescription
         }
@@ -177,7 +197,7 @@ struct DiffTextView: View {
 
     var body: some View {
         MonospacedTextView(
-            text: diff, highlightsDiff: true, continuationPrefix: continuationPrefix, initialHunk: initialHunk
+            text: diff, style: .patch, continuationPrefix: continuationPrefix, initialHunk: initialHunk
         )
     }
 }
@@ -188,15 +208,56 @@ struct DiffTextView: View {
 /// diff lines make expensive; an `NSTextView` also brings native selection, find and
 /// scrolling, which a diff viewer needs anyway.
 struct MonospacedTextView: NSViewRepresentable {
-    let text: String
-    var highlightsDiff = false
-    var continuationPrefix: String?
-    var initialHunk = UnifiedDiffHunk()
+    enum Style {
+        case plain
+        case patch
+        case comparison
+    }
+
+    private let text: String
+    private let continuationPrefix: String?
+    private let initialHunk: UnifiedDiffHunk
+    private let style: Style
+    private let comparison: FileComparison?
+    private let navigation: FileComparisonNavigation?
+
+    init(
+        text: String, style: Style = .plain, continuationPrefix: String? = nil,
+        initialHunk: UnifiedDiffHunk = .init()
+    ) {
+        self.text = text
+        self.continuationPrefix = continuationPrefix
+        self.initialHunk = initialHunk
+        self.style = style
+        comparison = nil
+        navigation = nil
+    }
+
+    init(comparison: FileComparison, navigation: FileComparisonNavigation) {
+        text = comparison.text
+        continuationPrefix = nil
+        initialHunk = .init()
+        style = .comparison
+        self.comparison = comparison
+        self.navigation = navigation
+    }
 
     func makeCoordinator() -> Coordinator { Coordinator() }
 
     func makeNSView(context: Context) -> NSScrollView {
-        let textView = NSTextView()
+        let (scrollView, textView) = Self.makeEditor(usesTextKit1: comparison != nil)
+        context.coordinator.textView = textView
+        if comparison != nil {
+            let ruler = FileComparisonRuler(scrollView: scrollView, textView: textView)
+            ruler.onScroll = { [weak navigation] in navigation?.scheduleUpdate() }
+            context.coordinator.comparisonRuler = ruler
+        }
+        apply(to: textView, in: scrollView, coordinator: context.coordinator)
+        return scrollView
+    }
+
+    static func makeEditor(usesTextKit1: Bool) -> (NSScrollView, NSTextView) {
+        let textView = usesTextKit1 ? NSTextView(usingTextLayoutManager: false) : NSTextView()
         textView.isEditable = false
         textView.isSelectable = true
         textView.isRichText = false
@@ -221,44 +282,57 @@ struct MonospacedTextView: NSViewRepresentable {
         scrollView.autohidesScrollers = true
         scrollView.drawsBackground = false
 
-        context.coordinator.textView = textView
-        apply(to: textView, coordinator: context.coordinator)
-        return scrollView
+        return (scrollView, textView)
     }
 
     func updateNSView(_ scrollView: NSScrollView, context: Context) {
         guard let textView = context.coordinator.textView else { return }
-        apply(to: textView, coordinator: context.coordinator)
+        apply(to: textView, in: scrollView, coordinator: context.coordinator)
     }
 
-    private func apply(to textView: NSTextView, coordinator: Coordinator) {
-        guard coordinator.lastText != text || coordinator.highlightsDiff != highlightsDiff ||
-                coordinator.lastContinuationPrefix != continuationPrefix || coordinator.lastInitialHunk != initialHunk else { return }
+    private func apply(to textView: NSTextView, in scrollView: NSScrollView, coordinator: Coordinator) {
+        guard coordinator.lastText != text || coordinator.style != style ||
+                coordinator.lastContinuationPrefix != continuationPrefix || coordinator.lastInitialHunk != initialHunk ||
+                coordinator.lastComparison != comparison else { return }
         coordinator.lastText = text
         coordinator.lastContinuationPrefix = continuationPrefix
         coordinator.lastInitialHunk = initialHunk
-        coordinator.highlightsDiff = highlightsDiff
-        if highlightsDiff {
-            textView.textStorage?.setAttributedString(
-                Self.attributed(text, continuationPrefix: continuationPrefix, initialHunk: initialHunk)
-            )
-        } else {
+        coordinator.style = style
+        coordinator.lastComparison = comparison
+        if style == .plain {
             textView.string = text
             textView.font = GitTreesUI.monospacedNSFont
             textView.textColor = .labelColor
+        } else {
+            textView.textStorage?.setAttributedString(
+                Self.attributed(
+                    text, style: style, continuationPrefix: continuationPrefix, initialHunk: initialHunk
+                )
+            )
+        }
+        if let comparison {
+            coordinator.comparisonRuler?.setLines(comparison.lines)
+            navigation?.setComparison(comparison, in: scrollView)
         }
         textView.scroll(NSPoint(x: 0, y: 0))
     }
 
-    /// Colours patch headers and hunk contents using the current diff context.
+    /// Colours each line by its prefix. Full-file comparisons have already had Git's
+    /// headers removed, so a source line starting with "++" or "--" is a normal change.
     static func attributed(
-        _ diff: String, continuationPrefix: String? = nil,
+        _ diff: String, style: Style, fixedLineHeight: Bool = false, continuationPrefix: String? = nil,
         initialHunk: UnifiedDiffHunk = .init()
     ) -> NSAttributedString {
         let result = NSMutableAttributedString()
         let font = GitTreesUI.monospacedNSFont
         let paragraph = NSMutableParagraphStyle()
         paragraph.lineBreakMode = .byClipping
+        if fixedLineHeight {
+            let height = ceil(font.ascender - font.descender + font.leading)
+            paragraph.minimumLineHeight = height
+            paragraph.maximumLineHeight = height
+        }
+
         var hunk = initialHunk
         // Match the paginator's LF boundaries, including when LF is part of CRLF.
         let lines = diff.unicodeScalars.split(separator: "\n", omittingEmptySubsequences: false)
@@ -269,9 +343,9 @@ struct MonospacedTextView: NSViewRepresentable {
             var colour = NSColor.labelColor
             var background: NSColor?
 
-            let isFileHeader = !hunk.hasRemainingLines
+            let isFileHeader = style == .patch && !hunk.hasRemainingLines
                 && (prefix.utf8.starts(with: "+++".utf8) || prefix.utf8.starts(with: "---".utf8))
-            hunk.consume(prefix)
+            if style == .patch { hunk.consume(prefix) }
             if isFileHeader {
                 colour = .secondaryLabelColor
             } else if prefix.hasPrefix("@@") {
@@ -304,9 +378,11 @@ struct MonospacedTextView: NSViewRepresentable {
 
     final class Coordinator {
         weak var textView: NSTextView?
+        weak var comparisonRuler: FileComparisonRuler?
         var lastText: String?
         var lastContinuationPrefix: String?
         var lastInitialHunk = UnifiedDiffHunk()
-        var highlightsDiff = false
+        var lastComparison: FileComparison?
+        var style: Style = .plain
     }
 }

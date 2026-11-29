@@ -5,19 +5,21 @@ import SwiftUI
 /// The Changes tab: staged and unstaged file lists on the left, diff on the right, and
 /// the commit editor beneath the file lists.
 struct ChangesView: View {
+    @State private var showsContext = false
+
     var body: some View {
         HSplitView {
             VStack(spacing: 0) {
                 // The file list takes the slack so the commit editor keeps its
                 // natural height at the bottom of the column.
-                FileChangeList()
+                FileChangeList(showsContext: $showsContext)
                     .frame(maxWidth: .infinity, maxHeight: .infinity)
                 Divider()
                 CommitView()
             }
             .frame(minWidth: 260, idealWidth: 340, maxWidth: 520, maxHeight: .infinity)
 
-            DiffView()
+            DiffView(showsContext: $showsContext)
                 .frame(minWidth: 380, maxWidth: .infinity, maxHeight: .infinity)
         }
         .frame(maxWidth: .infinity, maxHeight: .infinity)
@@ -28,6 +30,7 @@ struct ChangesView: View {
 struct FileChangeList: View {
     @Environment(RepositoryService.self) private var service
     @Environment(AppCommands.self) private var commands
+    @Binding var showsContext: Bool
 
     /// The List drives its own `@State` rather than a binding computed from the service.
     /// A computed binding works for the modifier-click gestures but leaves a plain click
@@ -225,6 +228,16 @@ struct FileChangeList: View {
         let toUnstage = rows.filter(\.staged).map(\.change)
         let untracked = rows.map(\.change).filter { $0.kind == .untracked }
         let conflicted = rows.map(\.change).filter(\.isConflicted)
+
+        if rows.count == 1, let row = rows.first, !row.change.isConflicted, !row.change.isSubmodule {
+            Button("Compare in Context") {
+                selection = [row.id]
+                service.selectedFileKeys = selection
+                service.focusSelectedFile(resettingSide: true)
+                showsContext = true
+            }
+            Divider()
+        }
 
         // Quick, whole-file conflict resolution, above the plain stage/unstage actions.
         if !conflicted.isEmpty {

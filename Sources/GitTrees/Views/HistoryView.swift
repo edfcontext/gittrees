@@ -245,6 +245,9 @@ struct HistoryView: View {
 
 /// Message, changed files and the unified diff of the selected file.
 struct CommitInspector: View {
+    @Environment(RepositoryService.self) private var service
+    @State private var showsContext = false
+
     let detail: CommitDetail?
     @Binding var selectedFileID: CommitFileChange.ID?
     let diffText: String
@@ -342,6 +345,10 @@ struct CommitInspector: View {
                     CommitFileRow(change: file)
                         .tag(file.id)
                         .contextMenu {
+                            Button("Compare in Context") {
+                                selectedFileID = file.id
+                                showsContext = true
+                            }
                             Button("Copy Path") {
                                 NSPasteboard.general.clearContents()
                                 NSPasteboard.general.setString(file.path, forType: .string)
@@ -381,7 +388,8 @@ struct CommitInspector: View {
                             .truncationMode(.head)
                     }
                     Spacer(minLength: 0)
-                    if isLoadingDiff {
+                    FileComparisonToggle(isOn: $showsContext)
+                    if isLoadingDiff && !showsContext {
                         ProgressView().controlSize(.small).scaleEffect(0.6)
                     }
                 } else {
@@ -405,7 +413,12 @@ struct CommitInspector: View {
 
     @ViewBuilder
     private var diffContent: some View {
-        if selectedFileID == nil {
+        if showsContext, let detail, let file = selectedFile {
+            FileComparisonView {
+                try await service.compareInContext(hash: detail.hash, change: file)
+            }
+            .id(ComparisonSelection(hash: detail.hash, file: file))
+        } else if selectedFileID == nil {
             ContentUnavailableView(
                 "No File Selected",
                 systemImage: "doc.text",
@@ -431,6 +444,11 @@ struct CommitInspector: View {
     private var selectedFile: CommitFileChange? {
         guard let selectedFileID else { return nil }
         return detail?.files.first { $0.id == selectedFileID }
+    }
+
+    private struct ComparisonSelection: Hashable {
+        let hash: String
+        let file: CommitFileChange
     }
 }
 

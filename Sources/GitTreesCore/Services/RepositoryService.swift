@@ -109,6 +109,8 @@ public final class RepositoryService {
     public private(set) var branches: [Branch] = []
     public private(set) var defaultBranch: Branch?
     public private(set) var status: WorktreeStatus = .empty
+    /// File contents can change between refreshes without changing their status codes.
+    public private(set) var worktreeStatusRevision = 0
     public private(set) var history: [CommitSummary] = []
     /// Changes even when refs are unchanged, so a manual refresh can retry Graph.
     public private(set) var graphRevision = 0
@@ -612,6 +614,7 @@ public final class RepositoryService {
                     return
                 }
                 self.status = loadedStatus
+                self.worktreeStatusRevision &+= 1
                 self.history = loadedHistory
                 self.mergeOperation = operation
                 self.reconcileSelectedFile()
@@ -1737,6 +1740,16 @@ public final class RepositoryService {
             staged: staged,
             contextLines: preferences.diffContextLines
         )
+    }
+
+    public func compareInContext(for change: FileChange, staged: Bool) async throws -> FileComparison? {
+        guard let worktree = selectedWorktree else { return nil }
+        return try await client.compareInContext(worktree: worktree.path, change: change, staged: staged)
+    }
+
+    public func compareInContext(hash: String, change: CommitFileChange) async throws -> FileComparison? {
+        guard let directory = selectedWorktree?.path ?? repository?.commandDirectory else { return nil }
+        return try await client.compareInContext(worktree: directory, hash: hash, change: change)
     }
 
     /// Identity, message and files for one commit, including repository-wide Graph.
