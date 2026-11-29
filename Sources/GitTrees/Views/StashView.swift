@@ -120,7 +120,7 @@ private struct StashDiffPane: View {
 
     @State private var preview: StashDiffPreview?
     @State private var page: StashDiffPreview.Page?
-    @State private var pageOffsets: [UInt64] = [0]
+    @State private var pageCursors: [StashDiffPreview.Cursor] = [.start]
     @State private var pageIndex = 0
     @State private var isLoading = true
     @State private var loadError: String?
@@ -201,7 +201,7 @@ private struct StashDiffPane: View {
         } else if isLoading {
             ProgressView("Loading stash diff…")
         } else if let page, !page.text.isEmpty {
-            DiffTextView(diff: page.text)
+            DiffTextView(diff: page.text, continuationPrefix: page.continuationPrefix, initialHunk: page.initialHunk)
         } else {
             ContentUnavailableView("Empty Diff", systemImage: "doc")
         }
@@ -219,9 +219,9 @@ private struct StashDiffPane: View {
             }
             .disabled(pageIndex == 0 || isLoading)
             Button("Next") {
-                guard let offset = page?.nextOffset else { return }
-                if pageIndex + 1 == pageOffsets.count {
-                    pageOffsets.append(offset)
+                guard let cursor = page?.nextCursor else { return }
+                if pageIndex + 1 == pageCursors.count {
+                    pageCursors.append(cursor)
                 }
                 isLoading = true
                 pageIndex += 1
@@ -248,7 +248,7 @@ private struct StashDiffPane: View {
             } else {
                 prepared = try await service.stashDiffPreview(stash)
             }
-            let loaded = try await prepared?.page(startingAt: pageOffsets[index])
+            let loaded = try await prepared?.page(startingAt: pageCursors[index])
             guard !Task.isCancelled else { return }
             preview = prepared
             page = loaded

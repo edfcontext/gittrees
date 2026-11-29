@@ -70,6 +70,7 @@ enum CommitDiffEvidence {
         var lines: [String]?
         var path: String?
         var kind = "M"
+        var hunk = UnifiedDiffHunk()
 
         func flush() {
             if let path {
@@ -81,6 +82,8 @@ enum CommitDiffEvidence {
         }
 
         for line in splitLines(diff) {
+            let isHunkContent = hunk.hasRemainingLines
+            hunk.consume(line)
             if line.hasPrefix("diff --git ") {
                 flush()
                 let ns = line as NSString
@@ -94,6 +97,8 @@ enum CommitDiffEvidence {
                 lines = []
             } else if lines == nil {
                 continue
+            } else if isHunkContent {
+                lines?.append(line)
             } else if line.hasPrefix("new file") {
                 kind = "A"
             } else if line.hasPrefix("deleted file") {

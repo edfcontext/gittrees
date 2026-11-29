@@ -166,9 +166,19 @@ struct DiffView: View {
 
 struct DiffTextView: View {
     let diff: String
+    let continuationPrefix: String?
+    let initialHunk: UnifiedDiffHunk
+
+    init(diff: String, continuationPrefix: String? = nil, initialHunk: UnifiedDiffHunk = .init()) {
+        self.diff = diff
+        self.continuationPrefix = continuationPrefix
+        self.initialHunk = initialHunk
+    }
 
     var body: some View {
-        MonospacedTextView(text: diff, highlightsDiff: true)
+        MonospacedTextView(
+            text: diff, highlightsDiff: true, continuationPrefix: continuationPrefix, initialHunk: initialHunk
+        )
     }
 }
 
@@ -180,6 +190,8 @@ struct DiffTextView: View {
 struct MonospacedTextView: NSViewRepresentable {
     let text: String
     var highlightsDiff = false
+    var continuationPrefix: String?
+    var initialHunk = UnifiedDiffHunk()
 
     func makeCoordinator() -> Coordinator { Coordinator() }
 
@@ -220,11 +232,16 @@ struct MonospacedTextView: NSViewRepresentable {
     }
 
     private func apply(to textView: NSTextView, coordinator: Coordinator) {
-        guard coordinator.lastText != text || coordinator.highlightsDiff != highlightsDiff else { return }
+        guard coordinator.lastText != text || coordinator.highlightsDiff != highlightsDiff ||
+                coordinator.lastContinuationPrefix != continuationPrefix || coordinator.lastInitialHunk != initialHunk else { return }
         coordinator.lastText = text
+        coordinator.lastContinuationPrefix = continuationPrefix
+        coordinator.lastInitialHunk = initialHunk
         coordinator.highlightsDiff = highlightsDiff
         if highlightsDiff {
-            textView.textStorage?.setAttributedString(Self.attributed(text))
+            textView.textStorage?.setAttributedString(
+                Self.attributed(text, continuationPrefix: continuationPrefix, initialHunk: initialHunk)
+            )
         } else {
             textView.string = text
             textView.font = GitTreesUI.monospacedNSFont
@@ -233,35 +250,44 @@ struct MonospacedTextView: NSViewRepresentable {
         textView.scroll(NSPoint(x: 0, y: 0))
     }
 
-    /// Colours each line by its unified-diff prefix. Nothing is parsed beyond the first
-    /// character, so unusual diffs degrade to plain monospaced text.
-    static func attributed(_ diff: String) -> NSAttributedString {
+    /// Colours patch headers and hunk contents using the current diff context.
+    static func attributed(
+        _ diff: String, continuationPrefix: String? = nil,
+        initialHunk: UnifiedDiffHunk = .init()
+    ) -> NSAttributedString {
         let result = NSMutableAttributedString()
         let font = GitTreesUI.monospacedNSFont
         let paragraph = NSMutableParagraphStyle()
         paragraph.lineBreakMode = .byClipping
-
-        for line in diff.split(separator: "\n", omittingEmptySubsequences: false) {
+        var hunk = initialHunk
+        // Match the paginator's LF boundaries, including when LF is part of CRLF.
+        let lines = diff.unicodeScalars.split(separator: "\n", omittingEmptySubsequences: false)
+        for (index, line) in lines.enumerated() {
             let text = String(line)
+            let prefix = index == 0 ? continuationPrefix ?? text : text
+            let marker = UnifiedDiffMarker(prefix)
             var colour = NSColor.labelColor
             var background: NSColor?
 
-            if text.hasPrefix("+++") || text.hasPrefix("---") {
+            let isFileHeader = !hunk.hasRemainingLines
+                && (prefix.utf8.starts(with: "+++".utf8) || prefix.utf8.starts(with: "---".utf8))
+            hunk.consume(prefix)
+            if isFileHeader {
                 colour = .secondaryLabelColor
-            } else if text.hasPrefix("@@") {
+            } else if prefix.hasPrefix("@@") {
                 colour = .systemPurple
-            } else if text.hasPrefix("diff ") || text.hasPrefix("index ")
-                        || text.hasPrefix("new file") || text.hasPrefix("deleted file")
-                        || text.hasPrefix("similarity index") || text.hasPrefix("rename ")
-                        || text.hasPrefix("old mode") || text.hasPrefix("new mode") {
+            } else if prefix.hasPrefix("diff ") || prefix.hasPrefix("index ")
+                        || prefix.hasPrefix("new file") || prefix.hasPrefix("deleted file")
+                        || prefix.hasPrefix("similarity index") || prefix.hasPrefix("rename ")
+                        || prefix.hasPrefix("old mode") || prefix.hasPrefix("new mode") {
                 colour = .secondaryLabelColor
-            } else if text.hasPrefix("+") {
+            } else if marker == .addition {
                 colour = .systemGreen
                 background = NSColor.systemGreen.withAlphaComponent(0.08)
-            } else if text.hasPrefix("-") {
+            } else if marker == .deletion {
                 colour = .systemRed
                 background = NSColor.systemRed.withAlphaComponent(0.08)
-            } else if text.hasPrefix("\\") {
+            } else if marker == .annotation {
                 colour = .tertiaryLabelColor
             }
 
@@ -279,6 +305,8 @@ struct MonospacedTextView: NSViewRepresentable {
     final class Coordinator {
         weak var textView: NSTextView?
         var lastText: String?
+        var lastContinuationPrefix: String?
+        var lastInitialHunk = UnifiedDiffHunk()
         var highlightsDiff = false
     }
 }

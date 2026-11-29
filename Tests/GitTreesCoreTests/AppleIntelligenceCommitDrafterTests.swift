@@ -126,6 +126,24 @@ struct AppleIntelligenceCommitDrafterTests {
         #expect(CommitDiffEvidence.extract(from: stagedDiff, bytes: 5_000).utf8.count <= 5_000)
     }
 
+    @Test("hunk lines that resemble patch headers remain evidence")
+    func keepsHeaderLikeChanges() {
+        let patch = """
+        diff --git a/file.txt b/file.txt
+        --- a/file.txt
+        +++ b/file.txt
+        @@ -1 +1 @@
+        --- removed text
+        +++ b/source text
+        """
+        #expect(CommitDiffEvidence.extract(from: patch, bytes: 5_000) == """
+        M file.txt
+        @@ -1 +1 @@
+        --- removed text
+        +++ b/source text
+        """)
+    }
+
     @Test("live on-device generation", .enabled(if: ProcessInfo.processInfo.environment["GITTREES_TEST_APPLE_INTELLIGENCE"] == "1"))
     func liveGeneration() async throws {
         let samples = [

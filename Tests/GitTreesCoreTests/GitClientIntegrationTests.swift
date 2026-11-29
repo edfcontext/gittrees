@@ -967,16 +967,16 @@ struct GitClientIntegrationTests {
 
         let original = try await client.stashDiff(repository: fixture.repository, commit: commit)
         let preview = try await client.stashDiffPreview(repository: fixture.repository, commit: commit)
-        var offset: UInt64? = 0
+        var cursor: StashDiffPreview.Cursor? = .start
         var pages: [String] = []
-        while let start = offset {
+        while let start = cursor {
             let page = try await preview.page(startingAt: start)
             #expect(!page.text.isEmpty)
             #expect(page.text.utf8.count <= 64 * 1_024)
             #expect(page.text.utf8.filter { $0 == 0x0A }.count <= 1_500)
-            if let next = page.nextOffset { try #require(next > start) }
+            if let next = page.nextCursor { try #require(next.offset > start.offset) }
             pages.append(page.text)
-            offset = page.nextOffset
+            cursor = page.nextCursor
         }
         #expect(pages.count > 3)
         #expect(pages.joined() == original)
