@@ -7,6 +7,17 @@ import Testing
     .enabled(if: FileManager.default.isExecutableFile(atPath: GitProcessRunner.defaultExecutablePath))
 )
 struct DashboardTests {
+    @Test func cleanRepositoryScanCompletesWithNoDirtyOrUnmergedWorktrees() async throws {
+        let fixture = try await GitClientIntegrationTests.Fixture()
+        defer { fixture.cleanUp() }
+
+        let scan = try await fixture.client.dashboardRepositories(at: [fixture.repository])
+        #expect(scan.issues.isEmpty)
+        #expect(scan.repositories.map(\.path) == [fixture.repository])
+        #expect(scan.repositories.flatMap(\.dirty).isEmpty)
+        #expect(scan.repositories.flatMap(\.unmerged).isEmpty)
+    }
+
     @Test func linkedWorktreeChangesAndMergeAreTrackedIndependently() async throws {
         let fixture = try await GitClientIntegrationTests.Fixture()
         defer { fixture.cleanUp() }
@@ -35,9 +46,24 @@ struct DashboardTests {
         try await fixture.git(["commit", "--allow-empty", "-m", "topic commit"], in: linked)
         try FileManager.default.removeItem(at: linked)
 
-        let summary = try await fixture.client.dashboardRepository(at: fixture.repository)
-        #expect(summary.issues == ["topic is unavailable."])
-        #expect(summary.dirty.isEmpty)
-        #expect(summary.unmerged == ["topic"])
+        let scan = try await fixture.client.dashboardRepositories(at: [fixture.repository])
+        #expect(scan.issues == ["\(fixture.repository.path): topic is unavailable."])
+        #expect(scan.repositories.map(\.path) == [fixture.repository])
+        #expect(scan.repositories.flatMap(\.dirty).isEmpty)
+        #expect(scan.repositories.flatMap(\.unmerged) == ["topic"])
+    }
+
+    @Test func failedRepositoryScanRetainsResultsFromOtherRepositories() async throws {
+        let fixture = try await GitClientIntegrationTests.Fixture()
+        defer { fixture.cleanUp() }
+        let unavailable = fixture.root.appendingPathComponent("unavailable-repository")
+        try fixture.write("updated\n", to: "README.md")
+
+        let scan = try await fixture.client.dashboardRepositories(at: [unavailable, fixture.repository])
+        #expect(scan.issues.count == 1)
+        #expect(scan.issues.first?.hasPrefix("\(unavailable.path): ") == true)
+        #expect(scan.repositories.map(\.path) == [fixture.repository])
+        #expect(scan.repositories.flatMap(\.dirty) == ["main"])
+        #expect(scan.repositories.flatMap(\.unmerged).isEmpty)
     }
 }

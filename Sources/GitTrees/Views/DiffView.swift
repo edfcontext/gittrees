@@ -245,7 +245,7 @@ struct MonospacedTextView: NSViewRepresentable {
     func makeCoordinator() -> Coordinator { Coordinator() }
 
     func makeNSView(context: Context) -> NSScrollView {
-        let (scrollView, textView) = Self.makeEditor(usesTextKit1: comparison != nil)
+        let (scrollView, textView) = Self.makeEditor(isComparison: comparison != nil)
         context.coordinator.textView = textView
         if comparison != nil {
             let ruler = FileComparisonRuler(scrollView: scrollView, textView: textView)
@@ -256,8 +256,8 @@ struct MonospacedTextView: NSViewRepresentable {
         return scrollView
     }
 
-    static func makeEditor(usesTextKit1: Bool) -> (NSScrollView, NSTextView) {
-        let textView = usesTextKit1 ? NSTextView(usingTextLayoutManager: false) : NSTextView()
+    static func makeEditor(isComparison: Bool) -> (NSScrollView, NSTextView) {
+        let textView = isComparison ? NSTextView(usingTextLayoutManager: false) : NSTextView()
         textView.isEditable = false
         textView.isSelectable = true
         textView.isRichText = false
@@ -275,7 +275,7 @@ struct MonospacedTextView: NSViewRepresentable {
             height: CGFloat.greatestFiniteMagnitude
         )
 
-        let scrollView = NSScrollView()
+        let scrollView = isComparison ? FileComparisonScrollView() : NSScrollView()
         scrollView.documentView = textView
         scrollView.hasVerticalScroller = true
         scrollView.hasHorizontalScroller = true
@@ -310,11 +310,13 @@ struct MonospacedTextView: NSViewRepresentable {
                 )
             )
         }
-        if let comparison {
-            coordinator.comparisonRuler?.setLines(comparison.lines)
+        if let comparison, let ruler = coordinator.comparisonRuler {
+            ruler.setLines(comparison.lines)
+            ruler.scrollToStart()
             navigation?.setComparison(comparison, in: scrollView)
+        } else {
+            textView.scroll(.zero)
         }
-        textView.scroll(NSPoint(x: 0, y: 0))
     }
 
     /// Colours each line by its prefix. Full-file comparisons have already had Git's

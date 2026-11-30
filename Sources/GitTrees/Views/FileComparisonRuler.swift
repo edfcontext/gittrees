@@ -62,6 +62,10 @@ final class FileComparisonRuler: NSRulerView {
         needsDisplay = true
     }
 
+    func scrollToStart() {
+        (scrollView as? FileComparisonScrollView)?.scrollToStart()
+    }
+
     override func drawHashMarksAndLabels(in rect: NSRect) {
         let divider = NSRect(x: bounds.maxX - 1, y: bounds.minY, width: 1, height: bounds.height)
         NSColor.separatorColor.setFill()
@@ -112,5 +116,28 @@ final class FileComparisonRuler: NSRulerView {
     @objc private func scrollBoundsChanged() {
         needsDisplay = true
         onScroll?()
+    }
+}
+
+@MainActor
+final class FileComparisonScrollView: NSScrollView {
+    private var needsScrollToStart = false
+
+    func scrollToStart() {
+        needsScrollToStart = true
+        tile()
+    }
+
+    override func tile() {
+        super.tile()
+        let clip = contentView
+        // SwiftUI can set the comparison before AppKit has sized the pane and applied the gutter inset.
+        guard needsScrollToStart, clip.bounds.width > 0,
+              let ruler = verticalRulerView, ruler.frame.width > 0 else { return }
+        needsScrollToStart = false
+        var start = clip.bounds
+        start.origin = NSPoint(x: -clip.contentInsets.left, y: 0)
+        clip.scroll(to: clip.constrainBoundsRect(start).origin)
+        reflectScrolledClipView(clip)
     }
 }

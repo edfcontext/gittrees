@@ -28,8 +28,8 @@ final class SideBySideFileComparisonPanes: NSView {
     private var synchronizing = false
 
     init(navigation: FileComparisonNavigation) {
-        (originalScrollView, originalTextView) = MonospacedTextView.makeEditor(usesTextKit1: true)
-        (updatedScrollView, updatedTextView) = MonospacedTextView.makeEditor(usesTextKit1: true)
+        (originalScrollView, originalTextView) = MonospacedTextView.makeEditor(isComparison: true)
+        (updatedScrollView, updatedTextView) = MonospacedTextView.makeEditor(isComparison: true)
         originalRuler = FileComparisonRuler(scrollView: originalScrollView, textView: originalTextView, columns: .original)
         updatedRuler = FileComparisonRuler(scrollView: updatedScrollView, textView: updatedTextView, columns: .updated)
         self.navigation = navigation
@@ -104,7 +104,7 @@ final class SideBySideFileComparisonPanes: NSView {
             MonospacedTextView.attributed(text, style: .comparison, fixedLineHeight: true)
         )
         ruler.setLines(lines)
-        textView.scroll(NSPoint(x: 0, y: 0))
+        ruler.scrollToStart()
     }
 
     private func synchronizeVerticalPosition(from source: NSScrollView, to target: NSScrollView) {

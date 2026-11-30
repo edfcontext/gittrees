@@ -1,13 +1,51 @@
 import AppKit
+import SwiftUI
 import Testing
 @testable import GitTrees
 @testable import GitTreesCore
 
 @MainActor
 struct FileComparisonAppearanceTests {
+    @Test("Both comparison layouts open with the start of each row visible", arguments: [false, true])
+    func comparisonOpensAtStartOfRows(sideBySide: Bool) async throws {
+        let suffix = String(repeating: "x", count: 120)
+        let comparison = FileComparison(lines: (1...40).map { (line: Int) in
+            .init(text: " line \(line) \(suffix)", oldNumber: line, newNumber: line)
+        } + [.init(text: "+added", oldNumber: nil, newNumber: 41)])
+        let navigation = FileComparisonNavigation()
+        let content = sideBySide
+            ? AnyView(SideBySideFileComparisonView(comparison: comparison, navigation: navigation))
+            : AnyView(MonospacedTextView(comparison: comparison, navigation: navigation))
+        let host = NSHostingView(rootView: content)
+        host.frame = NSRect(x: 0, y: 0, width: 600, height: 160)
+        host.layoutSubtreeIfNeeded()
+        await Task.yield()
+        host.layoutSubtreeIfNeeded()
+
+        let scrollViews = comparisonScrollViews(in: host)
+        #expect(scrollViews.count == (sideBySide ? 2 : 1))
+        for scrollView in scrollViews {
+            let textView = try #require(scrollView.documentView as? NSTextView)
+            let ruler = try #require(scrollView.verticalRulerView)
+            let textOrigin = scrollView.convert(textView.textContainerOrigin, from: textView)
+            let gap = textOrigin.x - ruler.frame.maxX
+            #expect(abs(gap - textView.textContainerInset.width) < 1)
+
+            let clip = scrollView.contentView
+            clip.scroll(to: NSPoint(x: 80, y: clip.bounds.minY))
+            scrollView.tile()
+            #expect(abs(clip.bounds.minX - 80) < 1)
+        }
+    }
+
+    private func comparisonScrollViews(in view: NSView) -> [NSScrollView] {
+        if let scrollView = view as? NSScrollView { return [scrollView] }
+        return view.subviews.flatMap(comparisonScrollViews(in:))
+    }
+
     @Test("The gutter divider stays inside the file area when the dirty rect extends into the toolbar")
     func gutterDividerClipsToFileArea() throws {
-        let (scrollView, textView) = MonospacedTextView.makeEditor(usesTextKit1: true)
+        let (scrollView, textView) = MonospacedTextView.makeEditor(isComparison: true)
         let ruler = FileComparisonRuler(scrollView: scrollView, textView: textView, columns: .original)
         ruler.frame = NSRect(x: 0, y: 0, width: 40, height: 60)
 

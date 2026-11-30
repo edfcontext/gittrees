@@ -85,7 +85,8 @@ struct DashboardView: View {
             }
             Divider()
             if rows.isEmpty {
-                Text(loading ? "Checking repositories…" : empty).foregroundStyle(.secondary)
+                Text(Self.emptyMessage(empty, loading: loading, hasIssues: !problems.isEmpty))
+                    .foregroundStyle(.secondary)
             }
             ForEach(rows) { repo in
                 Button {
@@ -111,24 +112,18 @@ struct DashboardView: View {
         .overlay { RoundedRectangle(cornerRadius: 10).strokeBorder(.quaternary) }
     }
 
+    static func emptyMessage(_ confirmed: String, loading: Bool, hasIssues: Bool) -> String {
+        if loading { return "Checking repositories…" }
+        if hasIssues { return "Scan incomplete. Some results may be missing." }
+        return confirmed
+    }
+
     private func reload(_ request: Scan) async {
         loading = true
         let client = GitClient(runner: GitProcessRunner(executablePath: request.executable))
-        var results: [DashboardRepository] = []
-        var issues: [String] = []
-        for path in request.paths {
-            guard !Task.isCancelled else { return }
-            do {
-                let repo = try await client.dashboardRepository(at: path)
-                results.append(repo)
-                issues += repo.issues.map { "\(path.path): \($0)" }
-            } catch {
-                issues.append("\(path.path): \(error.localizedDescription)")
-            }
-        }
-        guard !Task.isCancelled else { return }
-        repositories = results
-        problems = issues
+        guard let result = try? await client.dashboardRepositories(at: request.paths), !Task.isCancelled else { return }
+        repositories = result.repositories
+        problems = result.issues
         loading = false
     }
 }

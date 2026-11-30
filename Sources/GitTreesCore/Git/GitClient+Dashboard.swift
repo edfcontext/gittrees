@@ -10,6 +10,23 @@ public struct DashboardRepository: Identifiable, Sendable {
 }
 
 extension GitClient {
+    package func dashboardRepositories(at paths: [URL]) async throws -> (repositories: [DashboardRepository], issues: [String]) {
+        var repositories: [DashboardRepository] = []
+        var issues: [String] = []
+        for path in paths {
+            try Task.checkCancellation()
+            do {
+                let repository = try await dashboardRepository(at: path)
+                repositories.append(repository)
+                issues += repository.issues.map { "\(path.path): \($0)" }
+            } catch {
+                issues.append("\(path.path): \(error.localizedDescription)")
+            }
+        }
+        try Task.checkCancellation()
+        return (repositories, issues)
+    }
+
     public func dashboardRepository(at path: URL) async throws -> DashboardRepository {
         var summary = DashboardRepository(path: path)
         let trees = try await worktrees(repository: path)
