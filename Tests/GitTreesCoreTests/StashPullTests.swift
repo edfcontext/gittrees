@@ -323,6 +323,81 @@ struct StashPullTests {
             == "LOCAL untracked file")
     }
 
+    @Test("manual apply reports an already-present stash only when the saved untracked content matches",
+          arguments: [true, false])
+    func alreadyPresentManualStash(untrackedMatches: Bool) async throws {
+        let fixture = try await Fixture()
+        defer { fixture.cleanUp() }
+        let context = String(repeating: "context\n", count: 8)
+        try fixture.write("line1\nline2\nline3\n" + context, to: "file.txt")
+        try await fixture.git(["commit", "--quiet", "--all", "--message", "add surrounding context"], in: fixture.work)
+        let tracked = "line1\nline2\nSAVED\n" + context
+        let binary = Data([0, 255, 9, 42])
+        let untracked = fixture.work.appendingPathComponent("untracked file.dat")
+        try fixture.write(tracked, to: "file.txt")
+        try binary.write(to: untracked)
+        await fixture.service.createStash(message: "check saved changes", includeUntracked: true)
+        let stash = try #require(fixture.service.stashes.first)
+
+        try fixture.write(tracked + "additional local content\n", to: "file.txt")
+        let currentBinary = untrackedMatches ? binary : Data([0, 255, 9, 41])
+        try currentBinary.write(to: untracked)
+        let originalStatus = try await fixture.git(["status", "--porcelain"], in: fixture.work)
+        await fixture.service.applyStash(stash)
+
+        if untrackedMatches {
+            #expect(fixture.service.lastOperationOutput?.contains("are already in") == true)
+            #expect(fixture.service.lastError == nil)
+            #expect(fixture.service.stashRecovery == nil)
+        } else {
+            #expect(fixture.service.lastOperationOutput == nil)
+            #expect(fixture.service.lastError?.detail?.contains("untracked file.dat") == true)
+            #expect(fixture.service.stashRecovery?.stashCommit == stash.commit)
+        }
+        #expect(try fixture.fileContents() == tracked + "additional local content\n")
+        #expect(try Data(contentsOf: untracked) == currentBinary)
+        #expect(try await fixture.git(["status", "--porcelain"], in: fixture.work) == originalStatus)
+        #expect(fixture.service.stashes.map(\.commit) == [stash.commit])
+    }
+
+    @Test("a blocked stash apply can be restored at its base without touching the source")
+    func restoreBlockedStashInNewWorktree() async throws {
+        let fixture = try await Fixture()
+        defer { fixture.cleanUp() }
+        let base = try await fixture.git(["rev-parse", "HEAD"], in: fixture.work)
+        try fixture.localEdit(line1: "STAGED")
+        try await fixture.git(["add", "file.txt"], in: fixture.work)
+        try fixture.localEdit(line1: "STAGED", line3: "UNSTAGED")
+        try fixture.write("saved untracked\n", to: "new.txt")
+        await fixture.service.createStash(message: "restore a separate copy", includeUntracked: true)
+        let stash = try #require(fixture.service.stashes.first)
+
+        try await fixture.commitLocal(line3: "NEW HEAD")
+        try fixture.localEdit(line1: "CURRENT", line3: "NEW HEAD")
+        try fixture.write("current untracked\n", to: "new.txt")
+        let originalHead = try await fixture.git(["rev-parse", "HEAD"], in: fixture.work)
+        let originalStatus = try await fixture.git(["status", "--porcelain"], in: fixture.work)
+        await fixture.service.applyStash(stash)
+        #expect(fixture.service.stashRecovery?.stashCommit == stash.commit)
+
+        let path = fixture.root.appendingPathComponent("restore", isDirectory: true)
+        let restored = try #require(await fixture.service.restoreStashInNewWorktree(stash, at: path))
+        #expect(fixture.service.selectedWorktreePath == restored.id)
+        #expect(restored.branchName == nil)
+        #expect(try await fixture.git(["rev-parse", "HEAD"], in: path) == base)
+        #expect(try await fixture.git(["show", ":file.txt"], in: path) == "STAGED\nline2\nline3")
+        #expect(try String(contentsOf: path.appendingPathComponent("file.txt"), encoding: .utf8)
+                == "STAGED\nline2\nUNSTAGED\n")
+        #expect(try String(contentsOf: path.appendingPathComponent("new.txt"), encoding: .utf8)
+                == "saved untracked\n")
+        #expect(try await fixture.git(["rev-parse", "HEAD"], in: fixture.work) == originalHead)
+        #expect(try await fixture.git(["status", "--porcelain"], in: fixture.work) == originalStatus)
+        #expect(try fixture.fileContents() == "CURRENT\nline2\nNEW HEAD\n")
+        #expect(try String(contentsOf: fixture.work.appendingPathComponent("new.txt"), encoding: .utf8)
+                == "current untracked\n")
+        #expect(fixture.service.stashes.map(\.commit) == [stash.commit])
+    }
+
     @Test("a missing stash is reported without promising a nonexistent saved copy")
     func missingManualStash() async throws {
         let fixture = try await Fixture()

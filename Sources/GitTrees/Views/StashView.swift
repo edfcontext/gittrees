@@ -10,6 +10,8 @@ import SwiftUI
 struct StashView: View {
     @Environment(RepositoryService.self) private var service
 
+    let onRestoreInNewWorktree: (Stash) -> Void
+
     @State private var confirmingDrop: Stash?
 
     var body: some View {
@@ -71,6 +73,8 @@ struct StashView: View {
             Task { await service.applyStash(stash) }
         }
         .disabled(service.selectedWorktree == nil)
+        Button("Restore in New Worktree…") { onRestoreInNewWorktree(stash) }
+            .disabled(service.activeOperation != nil)
         Divider()
         Button("Copy Stash Ref") {
             NSPasteboard.general.clearContents()

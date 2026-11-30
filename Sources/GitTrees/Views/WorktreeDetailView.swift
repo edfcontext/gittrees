@@ -28,6 +28,13 @@ struct WorktreeDetailView: View {
     let onShowStashRecoveryDetails: (PresentableError) -> Void
 
     @State private var tab: Tab = .changes
+    @State private var stashToRestore: StashRestoreRequest?
+
+    private struct StashRestoreRequest {
+        let stash: Stash
+        let path: URL
+        let repositoryID: Repository.ID
+    }
 
     var body: some View {
         VStack(spacing: 0) {
@@ -79,6 +86,26 @@ struct WorktreeDetailView: View {
         .onChange(of: scenePhase) { _, phase in
             if phase == .active { service.refreshSelectedWorktree() }
         }
+        .confirmationDialog(
+            "Restore Stash in New Worktree?",
+            isPresented: Binding(
+                get: { stashToRestore != nil },
+                set: { if !$0 { stashToRestore = nil } }
+            ),
+            presenting: stashToRestore
+        ) { request in
+            Button("Restore in New Worktree") {
+                Task {
+                    guard service.repository?.id == request.repositoryID else { return }
+                    if await service.restoreStashInNewWorktree(request.stash, at: request.path) != nil {
+                        tab = .changes
+                    }
+                }
+            }
+            Button("Cancel", role: .cancel) {}
+        } message: { request in
+            Text("Restore stash \(request.stash.shortCommit) at its original commit in a detached worktree at \(request.path.path). GitTrees will keep the saved stash.")
+        }
     }
 
     /// The tab's name, with a stash count so the user can see stashes exist without
@@ -105,6 +132,10 @@ struct WorktreeDetailView: View {
                 tab = .stashes
             }
             .disabled(!service.stashes.contains { $0.commit == recovery.stashCommit })
+            if let stash = service.stashes.first(where: { $0.commit == recovery.stashCommit }) {
+                Button("Restore in New Worktree…") { requestStashRestore(stash) }
+                    .disabled(service.activeOperation != nil)
+            }
             Button("Details…") { onShowStashRecoveryDetails(recovery.error) }
             Divider()
             Button("Dismiss Recovery Notice") { service.dismissStashRecovery() }
@@ -116,6 +147,17 @@ struct WorktreeDetailView: View {
         .fixedSize()
         .controlSize(.small)
         .help(recovery.error.message)
+    }
+
+    private func requestStashRestore(_ stash: Stash) {
+        guard let repository = service.repository else { return }
+        let candidate = WorktreePathSuggester.suggestedPath(
+            worktreeRoot: preferences.worktreeRoot(for: repository),
+            branch: "stash-\(stash.shortCommit)"
+        )
+        stashToRestore = StashRestoreRequest(
+            stash: stash, path: WorktreePathSuggester.availablePath(candidate), repositoryID: repository.id
+        )
     }
 
     private func reviewStashChanges() {
@@ -138,7 +180,7 @@ struct WorktreeDetailView: View {
                 HistoryView(onCreateWorktreeAtCommit: onCreateWorktreeAtCommit,
                             onCreateReferenceAtCommit: onCreateReferenceAtCommit)
             case .stashes:
-                StashView()
+                StashView(onRestoreInNewWorktree: requestStashRestore)
             case .branchInfo:
                 BranchInfoView(worktree: worktree, onAddRemote: onAddRemote)
             }

@@ -69,6 +69,8 @@ public enum GitError: Error, LocalizedError, Sendable {
     case operationInProgress(path: String)
     /// A transfer of uncommitted changes was asked for in a worktree that has none.
     case noLocalChanges(path: String)
+    /// A stash that was removed before an operation began.
+    case stashUnavailable(String)
     /// A transfer of uncommitted changes could not be finished. Nothing is lost — the
     /// changes are in the stash commit named here — but the user has to place them.
     case changesLeftInStash(stash: String, reason: String)
@@ -93,6 +95,8 @@ public enum GitError: Error, LocalizedError, Sendable {
             return "Another operation is already running in \(path)."
         case .noLocalChanges(let path):
             return "There are no uncommitted changes in \(path) to move."
+        case .stashUnavailable(let commit):
+            return "Stash \(commit.prefix(7)) is no longer in the stash list."
         case .changesLeftInStash(let stash, let reason):
             return "\(reason)\n\nNothing was lost: the changes are in stash \(String(stash.prefix(7)))."
         }

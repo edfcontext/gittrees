@@ -2104,7 +2104,7 @@ public final class RepositoryService {
             detail: diagnosticOutput(error),
             recoverySteps: [
                 "Review Changes and resolve any conflicted files. Inspect the saved stash in Stashes to find work that was not restored.",
-                "Keep the saved stash until you have confirmed that all original changes are present. Review the recovery notice before applying the stash again."
+                "To restore a separate copy, choose Restore in New Worktree from the stash recovery menu."
             ]
         )
     }
@@ -2201,9 +2201,16 @@ public final class RepositoryService {
         }
         defer { release(worktree) }
 
-        enum ApplyOutcome: Sendable { case clean, recovery(PresentableError) }
+        enum ApplyOutcome: Sendable { case clean, alreadyPresent, recovery(PresentableError) }
 
         let outcome = await withOperation(label: "Applying stash…", worktree: worktree) { [client] () -> ApplyOutcome in
+            if (try? await client.stashChangesArePresent(worktree: worktree.path, stash: stash.commit)) == true {
+                guard try await client.stashSelector(repository: worktree.path, forCommit: stash.commit) != nil else {
+                    throw GitError.stashUnavailable(stash.commit)
+                }
+                return .alreadyPresent
+            }
+            try Task.checkCancellation()
             do {
                 try await client.stashApply(worktree: worktree.path, stash: stash.commit, restoringIndex: false)
                 return .clean
@@ -2228,9 +2235,67 @@ public final class RepositoryService {
         refreshSelectedWorktree()
         await statusTask?.value
 
-        if case .recovery(let error) = outcome {
+        switch outcome {
+        case .alreadyPresent:
+            if let recovery = stashRecoveryNotices[worktree.id], recovery.stashCommit == stash.commit {
+                if lastError?.id == recovery.error.id { lastError = nil }
+                stashRecoveryNotices.removeValue(forKey: worktree.id)
+            }
+            lastOperationOutput = "All changes from stash \(stash.shortCommit) are already in \(worktree.displayName)."
+        case .recovery(let error):
             showStashRecovery(stash: stash.commit, worktree: worktree, error: error)
+        case .clean, .none:
+            break
         }
+    }
+
+    /// Restores the saved state at its original base in a separate checkout.
+    /// Keep the stash even if checkout or apply fails, and surface any partial restore.
+    public func restoreStashInNewWorktree(_ stash: Stash, at path: URL) async -> Worktree? {
+        guard let repository, activeOperation == nil else { return nil }
+        autoFetchTask?.cancel()
+
+        let restored: Worktree?? = await withOperation(
+            label: "Restoring stash in new worktree…"
+        ) { [client] () -> PresentableError? in
+            let directory = repository.commandDirectory
+            guard try await client.stashSelector(repository: directory, forCommit: stash.commit) != nil else {
+                throw GitError.stashUnavailable(stash.commit)
+            }
+            guard !FileManager.default.fileExists(atPath: path.path) else {
+                throw GitError.couldNotCreateDirectory(path: path.path, reason: "The location already exists.")
+            }
+            try await client.createDetachedWorktree(repository: directory, path: path, at: "\(stash.commit)^1")
+            do {
+                try await client.stashApply(worktree: path, stash: stash.commit, restoringIndex: true)
+                return nil
+            } catch {
+                return Self.stashRecoveryError(
+                    title: "Stash Restore Incomplete",
+                    reason: "Git created the new worktree but could not restore all saved changes there.",
+                    stash: stash.commit, error: error
+                )
+            }
+        } onFailure: { error in
+            PresentableError(title: "Could Not Create Stash Worktree", error: error)
+        } thenReturning: { [weak self] issue -> Worktree? in
+            guard let self, self.repository?.id == repository.id else { return nil }
+            await self.reload(presentError: false)
+            guard self.repository?.id == repository.id else { return nil }
+            if let created = self.worktree(at: path) {
+                self.selectedWorktreePath = created.id
+                if let issue {
+                    self.showStashRecovery(stash: stash.commit, worktree: created, error: issue)
+                }
+                return created
+            }
+            self.lastError = issue ?? PresentableError(
+                title: "Could Not Load Stash Worktree",
+                message: "Git restored the stash at \(path.path). Refresh the worktree list to open it."
+            )
+            return nil
+        }
+        return restored ?? nil
     }
 
     public func stashDiff(_ stash: Stash) async throws -> String {
