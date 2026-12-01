@@ -711,41 +711,6 @@ public final class GitClient: Sendable {
         _ = try await run(arguments, in: worktree)
     }
 
-    /// Checks whether the entire saved worktree patch is present without changing files or the index.
-    /// Reversing the patch allows unrelated edits outside its hunks while still checking additions,
-    /// deletions, modes and binary data. Include the stash's untracked files in the same check.
-    func stashChangesArePresent(worktree: URL, stash: String) async throws -> Bool {
-        let patch = try StashDiffPreview()
-        _ = try await run(
-            ["-c", "diff.noprefix=false", "-c", "diff.mnemonicPrefix=false",
-             "stash", "show", "--include-untracked", "--no-ext-diff", "--no-textconv", "--no-renames",
-             "--ignore-submodules=none", "--submodule=short", "--binary", "--unified=3",
-             "--output=\(patch.patchURL.path)", stash, "--"],
-            in: worktree
-        )
-        let reverse = try await run(
-            ["-c", "apply.ignoreWhitespace=no", "-c", "core.fileMode=true",
-             "apply", "--reverse", "--check", "--whitespace=nowarn", "--", patch.patchURL.path],
-            in: worktree, acceptableExitCodes: [0, 1]
-        )
-        // Git can warn about a mode mismatch while returning success.
-        guard reverse.exitCode == 0, reverse.stderr.isEmpty else { return false }
-
-        // A worktree-only apply check can ignore a submodule's commit. Defer to
-        // normal stash apply when the patch includes gitlinks or the index is unmerged.
-        let raw = try await run(
-            ["stash", "show", "--include-untracked", "--no-renames", "--ignore-submodules=none",
-             "--raw", "-z", stash, "--"], in: worktree
-        )
-        let fields = raw.stdout.split(separator: 0)
-        guard !fields.isEmpty, fields.count.isMultiple(of: 2) else { return false }
-        for index in stride(from: 0, to: fields.count, by: 2) {
-            let modes = fields[index].split(separator: 32).prefix(2).map { String(decoding: $0, as: UTF8.self) }
-            guard modes.count == 2, modes[0] != ":160000", modes[1] != "160000" else { return false }
-        }
-        return try await run(["ls-files", "--unmerged", "-z"], in: worktree).stdout.isEmpty
-    }
-
     /// `git stash drop <stash@{n}>`. Takes a reflog selector, which `stashSelector`
     /// resolves from a commit hash: `drop` is the one stash command that cannot take a
     /// raw commit, because it deletes a reflog entry rather than a commit.

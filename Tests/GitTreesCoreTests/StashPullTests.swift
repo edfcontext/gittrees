@@ -323,9 +323,35 @@ struct StashPullTests {
             == "LOCAL untracked file")
     }
 
-    @Test("manual apply reports an already-present stash only when the saved untracked content matches",
+    @Test("manual stash apply restores the intended block when a different block already matches")
+    func manualApplyWithRepeatedBlocks() async throws {
+        let fixture = try await Fixture()
+        defer { fixture.cleanUp() }
+        let block = "before 1\nbefore 2\nbefore 3\noriginal\nafter 1\nafter 2\nafter 3\n"
+        let savedBlock = block.replacingOccurrences(of: "original", with: "saved")
+        // Keep the first hunk away from the file boundary so Git can match it at an offset.
+        let header = "header\n\n"
+        let separator = "\nseparator\n\n"
+        try fixture.write(header + block + separator + block, to: "file.txt")
+        try await fixture.git(["commit", "--quiet", "--all", "--message", "add repeated blocks"], in: fixture.work)
+
+        try fixture.write(header + savedBlock + separator + block, to: "file.txt")
+        await fixture.service.createStash(message: "edit the first block", includeUntracked: false)
+        let stash = try #require(fixture.service.stashes.first)
+        try fixture.write(header + block + separator + savedBlock, to: "file.txt")
+        try await fixture.git(["commit", "--quiet", "--all", "--message", "edit the second block"], in: fixture.work)
+
+        await fixture.service.applyStash(stash)
+
+        #expect(try fixture.fileContents() == header + savedBlock + separator + savedBlock)
+        #expect(fixture.service.lastError == nil)
+        #expect(fixture.service.stashRecovery == nil)
+        #expect(fixture.service.stashes.map(\.commit) == [stash.commit])
+    }
+
+    @Test("manual stash apply reports untracked collisions and preserves the existing files",
           arguments: [true, false])
-    func alreadyPresentManualStash(untrackedMatches: Bool) async throws {
+    func manualApplyWithUntrackedCollision(untrackedMatches: Bool) async throws {
         let fixture = try await Fixture()
         defer { fixture.cleanUp() }
         let context = String(repeating: "context\n", count: 8)
@@ -345,15 +371,9 @@ struct StashPullTests {
         let originalStatus = try await fixture.git(["status", "--porcelain"], in: fixture.work)
         await fixture.service.applyStash(stash)
 
-        if untrackedMatches {
-            #expect(fixture.service.lastOperationOutput?.contains("are already in") == true)
-            #expect(fixture.service.lastError == nil)
-            #expect(fixture.service.stashRecovery == nil)
-        } else {
-            #expect(fixture.service.lastOperationOutput == nil)
-            #expect(fixture.service.lastError?.detail?.contains("untracked file.dat") == true)
-            #expect(fixture.service.stashRecovery?.stashCommit == stash.commit)
-        }
+        #expect(fixture.service.lastOperationOutput == nil)
+        #expect(fixture.service.lastError?.detail?.contains("untracked file.dat") == true)
+        #expect(fixture.service.stashRecovery?.stashCommit == stash.commit)
         #expect(try fixture.fileContents() == tracked + "additional local content\n")
         #expect(try Data(contentsOf: untracked) == currentBinary)
         #expect(try await fixture.git(["status", "--porcelain"], in: fixture.work) == originalStatus)

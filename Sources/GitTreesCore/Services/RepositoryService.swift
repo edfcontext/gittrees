@@ -2201,15 +2201,9 @@ public final class RepositoryService {
         }
         defer { release(worktree) }
 
-        enum ApplyOutcome: Sendable { case clean, alreadyPresent, recovery(PresentableError) }
+        enum ApplyOutcome: Sendable { case clean, recovery(PresentableError) }
 
         let outcome = await withOperation(label: "Applying stash…", worktree: worktree) { [client] () -> ApplyOutcome in
-            if (try? await client.stashChangesArePresent(worktree: worktree.path, stash: stash.commit)) == true {
-                guard try await client.stashSelector(repository: worktree.path, forCommit: stash.commit) != nil else {
-                    throw GitError.stashUnavailable(stash.commit)
-                }
-                return .alreadyPresent
-            }
             try Task.checkCancellation()
             do {
                 try await client.stashApply(worktree: worktree.path, stash: stash.commit, restoringIndex: false)
@@ -2235,17 +2229,8 @@ public final class RepositoryService {
         refreshSelectedWorktree()
         await statusTask?.value
 
-        switch outcome {
-        case .alreadyPresent:
-            if let recovery = stashRecoveryNotices[worktree.id], recovery.stashCommit == stash.commit {
-                if lastError?.id == recovery.error.id { lastError = nil }
-                stashRecoveryNotices.removeValue(forKey: worktree.id)
-            }
-            lastOperationOutput = "All changes from stash \(stash.shortCommit) are already in \(worktree.displayName)."
-        case .recovery(let error):
+        if case .recovery(let error) = outcome {
             showStashRecovery(stash: stash.commit, worktree: worktree, error: error)
-        case .clean, .none:
-            break
         }
     }
 
