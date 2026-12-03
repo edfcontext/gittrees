@@ -27,6 +27,7 @@ struct RebaseTests {
         let base = try #require(fixture.service.mergeCandidates.first { $0.refName == ref })
 
         #expect(fixture.service.canRebase)
+        #expect(base.commitsBehindRemoteUpstream == nil)
         await fixture.service.rebase(onto: base)
 
         let current = try await fixture.git(["branch", "--show-current"], in: fixture.work)
@@ -42,6 +43,57 @@ struct RebaseTests {
         #expect(unchangedOther == original)
         #expect(try fixture.fileContents() == "local commit\n")
         #expect(try fixture.fileContents("base.txt") == "base content\n")
+    }
+
+    @Test("fetch and rebase uses the configured upstream and stops if it disappeared",
+          arguments: [false, true])
+    func fetchAndRebase(deleted: Bool) async throws {
+        let fixture = try await MergeTests.Fixture()
+        defer { fixture.cleanUp() }
+        let work = fixture.work
+        let remote = fixture.root.appendingPathComponent("remote.git")
+        try await fixture.git(["init", "--bare", remote.path], in: work)
+        try await fixture.git(["remote", "add", "team", remote.path], in: work)
+        try await fixture.git(["branch", "develop"], in: work)
+        let localBase = try await fixture.git(["rev-parse", "develop"], in: work)
+        try await fixture.git(["switch", "-c", "publish", "develop"], in: work)
+        try await fixture.git(["commit", "--allow-empty", "-m", "known upstream commit"], in: work)
+        let lastFetched = try await fixture.git(["rev-parse", "HEAD"], in: work)
+        try await fixture.git(["push", "team", "HEAD:refs/heads/integration"], in: work)
+        try await fixture.git(["branch", "--set-upstream-to=team/integration", "develop"], in: work)
+
+        try fixture.write("from the latest upstream\n", to: "upstream.txt")
+        try await fixture.git(["add", "upstream.txt"], in: work)
+        try await fixture.git(["commit", "-m", "new upstream commit"], in: work)
+        let latest = try await fixture.git(["rev-parse", "HEAD"], in: work)
+        try await fixture.git(["push", remote.path, "HEAD:refs/heads/integration"], in: work)
+        if deleted {
+            try await fixture.git(["update-ref", "-d", "refs/heads/integration"], in: remote)
+        }
+
+        try await fixture.git(["switch", "main"], in: work)
+        try await fixture.commitHere(contents: "topic work\n")
+        let original = try await fixture.git(["rev-parse", "HEAD"], in: work)
+        let base = try #require(fixture.branch(named: "develop"))
+        #expect(base.commitsBehindRemoteUpstream == 1)
+        #expect(base.upstreamName == "team/integration")
+
+        await fixture.service.fetchAndRebase(ontoUpstreamOf: base)
+
+        #expect(try await fixture.git(["branch", "--show-current"], in: work) == "main")
+        #expect(try await fixture.git(["rev-parse", "develop"], in: work) == localBase)
+        #expect(try fixture.fileContents() == "topic work\n")
+        if deleted {
+            #expect(fixture.service.lastError != nil)
+            #expect(try await fixture.git(["rev-parse", "HEAD"], in: work) == original)
+            #expect(try await fixture.git(["rev-parse", "team/integration"], in: work) == lastFetched)
+            #expect(!fixture.exists("upstream.txt"))
+        } else {
+            #expect(fixture.service.lastError == nil)
+            #expect(try await fixture.git(["rev-parse", "HEAD^"], in: work) == latest)
+            #expect(try await fixture.git(["rev-parse", "team/integration"], in: work) == latest)
+            #expect(try fixture.fileContents("upstream.txt") == "from the latest upstream\n")
+        }
     }
 
     @Test("a conflicting rebase exposes conflicts and abort restores the original branch")

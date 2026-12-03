@@ -1947,6 +1947,18 @@ public final class RepositoryService {
         }
     }
 
+    public func fetchAndRebase(ontoUpstreamOf base: Branch) async {
+        guard canRebase, let currentRef = selectedWorktree?.branchRef,
+              let current = selectedWorktree?.branchName,
+              base.commitsBehindRemoteUpstream != nil, let upstream = base.upstreamName else { return }
+        await runRemoteOperation(
+            label: "Fetching \(upstream) and rebasing \(current)…",
+            title: "Could Not Fetch and Rebase onto \(upstream)"
+        ) { [client] worktree in
+            try await client.fetchAndRebase(worktree: worktree.path, currentRef: currentRef, base: base)
+        }
+    }
+
     /// The outcome of a stash-pull-reapply, so the caller can tell a clean run from one
     /// the user has to finish resolving.
     private enum StashPullOutcome: Sendable {

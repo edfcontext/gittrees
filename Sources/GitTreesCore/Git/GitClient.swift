@@ -958,6 +958,32 @@ public final class GitClient: Sendable {
         return result.stdoutText + result.stderrText
     }
 
+    func fetchAndRebase(worktree: URL, currentRef: String, base: Branch) async throws -> String {
+        let result = try await run([
+            "for-each-ref", "--format=%(refname)%00%(upstream)%00%(upstream:remotename)%00%(upstream:remoteref)",
+            base.refName
+        ], in: worktree)
+        let fields = result.stdoutText.split(separator: "\n")
+            .map { $0.components(separatedBy: "\0") }
+            .first { $0.first == base.refName }
+        guard let fields, fields.count == 4, fields[1] == base.upstreamRef,
+              fields[1].hasPrefix(RefName.remotePrefix), !fields[2].isEmpty, fields[2] != ".",
+              fields[3].hasPrefix(RefName.localPrefix) else {
+            throw GitError.rebaseSelectionChanged
+        }
+
+        // Request the exact server branch so a deleted upstream cannot leave us using a stale ref.
+        let fetch = try await run([
+            "fetch", "--no-tags", "--refmap=", "--", fields[2], "+\(fields[3]):\(fields[1])"
+        ], in: worktree)
+        let head = try await run(["symbolic-ref", "--quiet", "HEAD"], in: worktree,
+                                 acceptableExitCodes: [0, 1]).trimmedStdout
+        guard head == currentRef else { throw GitError.rebaseSelectionChanged }
+
+        let output = try await rebase(worktree: worktree, onto: fields[1])
+        return fetch.stdoutText + fetch.stderrText + output
+    }
+
     /// `git branch --set-upstream-to=<ref>` for the branch checked out in `worktree`, so
     /// later bare pulls and pushes track it.
     public func setUpstream(worktree: URL, to ref: String) async throws {

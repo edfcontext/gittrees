@@ -19,6 +19,21 @@ struct BranchIntegrationSheet: View {
         service.selectedWorktree?.id == worktree.id
             && service.selectedWorktree?.branchRef == worktree.branchRef
     }
+    private var staleBase: (upstream: String, behind: Int)? {
+        guard rebase, let branch = selectedBranch,
+              let behind = branch.commitsBehindRemoteUpstream, let upstream = branch.upstreamName else { return nil }
+        return (upstream, behind)
+    }
+    private var canSubmit: Bool {
+        selectedBranch != nil && matchesSelection
+            && service.activeOperation == nil && !service.isBusy(worktree)
+            && (rebase ? service.canRebase : service.canMerge)
+    }
+    private var actionTitle: String {
+        if !rebase { return "Merge into \(currentName)" }
+        if staleBase != nil, let branch = selectedBranch { return "Rebase onto Local \(branch.name)" }
+        return "Rebase \(currentName)"
+    }
 
     var body: some View {
         VStack(alignment: .leading, spacing: 16) {
@@ -46,6 +61,10 @@ struct BranchIntegrationSheet: View {
             }
 
             if let branch = selectedBranch {
+                if let staleBase {
+                    upstreamWarning(branch: branch, upstream: staleBase.upstream, behind: staleBase.behind)
+                }
+
                 BranchAssistView(worktree: worktree, branch: branch)
                     .id(branch.refName)
 
@@ -77,8 +96,8 @@ struct BranchIntegrationSheet: View {
                 Spacer()
                 Button("Cancel", role: .cancel) { dismiss() }
                     .keyboardShortcut(.cancelAction)
-                Button(rebase ? "Rebase \(currentName)" : "Merge into \(currentName)") {
-                    guard matchesSelection, let branch = selectedBranch else { return }
+                Button(actionTitle) {
+                    guard canSubmit, let branch = selectedBranch else { return }
                     let shouldRebase = rebase
                     Task {
                         guard matchesSelection else { return }
@@ -90,10 +109,8 @@ struct BranchIntegrationSheet: View {
                     }
                     dismiss()
                 }
-                .keyboardShortcut(.defaultAction)
-                .disabled(selectedBranch == nil || !matchesSelection
-                    || service.activeOperation != nil || service.isBusy(worktree)
-                    || !(rebase ? service.canRebase : service.canMerge))
+                .keyboardShortcut(staleBase == nil ? .defaultAction : nil)
+                .disabled(!canSubmit)
             }
         }
         .padding(20)
@@ -104,5 +121,39 @@ struct BranchIntegrationSheet: View {
                 selectedRef = upstream
             }
         }
+    }
+
+    private func upstreamWarning(branch: Branch, upstream: String, behind: Int) -> some View {
+        VStack(alignment: .leading, spacing: 8) {
+            Label("Local \(branch.name) is behind \(upstream) by \(behind) \(behind == 1 ? "commit" : "commits").",
+                  systemImage: "exclamationmark.triangle.fill")
+                .font(.callout.weight(.semibold))
+                .foregroundStyle(.orange)
+                .fixedSize(horizontal: false, vertical: true)
+
+            Text("Based on the last fetch. Rebasing onto the local branch can replay commits already on the upstream.")
+                .font(.caption)
+                .fixedSize(horizontal: false, vertical: true)
+
+            if let ahead = branch.ahead, ahead > 0 {
+                Text("Local \(branch.name) also has \(ahead) \(ahead == 1 ? "commit" : "commits") absent from \(upstream).")
+                    .font(.caption)
+                    .fixedSize(horizontal: false, vertical: true)
+            }
+
+            Button("Fetch & Rebase onto \(upstream)") {
+                guard canSubmit else { return }
+                Task {
+                    guard matchesSelection else { return }
+                    await service.fetchAndRebase(ontoUpstreamOf: branch)
+                }
+                dismiss()
+            }
+            .keyboardShortcut(.defaultAction)
+            .disabled(!canSubmit)
+        }
+        .padding(12)
+        .frame(maxWidth: .infinity, alignment: .leading)
+        .background(.orange.opacity(0.1), in: RoundedRectangle(cornerRadius: 8))
     }
 }

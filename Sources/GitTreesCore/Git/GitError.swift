@@ -67,6 +67,8 @@ public enum GitError: Error, LocalizedError, Sendable {
     case unexpectedOutput(reason: String, arguments: [String])
     /// A destructive operation was already running against the same worktree.
     case operationInProgress(path: String)
+    /// The branch or upstream changed after the rebase was reviewed.
+    case rebaseSelectionChanged
     /// A transfer of uncommitted changes was asked for in a worktree that has none.
     case noLocalChanges(path: String)
     /// A stash that was removed before an operation began.
@@ -93,6 +95,8 @@ public enum GitError: Error, LocalizedError, Sendable {
             return "Unexpected output from git: \(reason)"
         case .operationInProgress(let path):
             return "Another operation is already running in \(path)."
+        case .rebaseSelectionChanged:
+            return "The checked-out branch or the rebase base’s upstream has changed. Reopen Merge / Rebase and review the branches."
         case .noLocalChanges(let path):
             return "There are no uncommitted changes in \(path) to move."
         case .stashUnavailable(let commit):

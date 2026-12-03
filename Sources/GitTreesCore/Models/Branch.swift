@@ -61,6 +61,13 @@ public struct Branch: Identifiable, Hashable, Sendable {
 
     public var hasUpstream: Bool { upstreamRef != nil }
 
+    /// How many commits the local branch is missing from its last fetched remote upstream.
+    public var commitsBehindRemoteUpstream: Int? {
+        guard kind == .local, upstreamRef?.hasPrefix(RefName.remotePrefix) == true,
+              !upstreamIsGone, let behind, behind > 0 else { return nil }
+        return behind
+    }
+
     /// Compact tracking description such as `↑2 ↓1`, or nil when there is nothing to say.
     public var trackingSummary: String? {
         if upstreamIsGone { return "upstream gone" }
