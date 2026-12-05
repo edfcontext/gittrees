@@ -61,6 +61,81 @@ struct RemoteWorktreeTests {
         }
     }
 
+    @Test("remote checkout starts at the selected remote and preserves colliding local branches")
+    func remoteCheckoutWithLocalCollisions() async throws {
+        let fixture = try await Fixture(remote: "origin", branch: "topic")
+        defer { fixture.cleanUp() }
+        let repo = fixture.git
+        for name in ["topic", "origin/topic"] { try await repo.git(["branch", name, "main"]) }
+        await fixture.service.open(directory: repo.repository)
+        let main = try #require(fixture.service.mainWorktree)
+        let remote = try fixture.remoteBranch("origin/topic")
+        let original = try await repo.git(["rev-parse", "refs/heads/main"]).trimmedStdout
+
+        await fixture.service.checkout(branch: remote, in: main)
+
+        #expect(fixture.service.lastError == nil)
+        let checkedOut = try #require(fixture.service.mainWorktree)
+        #expect(checkedOut.branchName == "topic-worktree")
+        #expect(checkedOut.head == remote.objectName)
+        #expect(fixture.service.branch(for: checkedOut)?.upstreamRef == remote.refName)
+        for name in ["topic", "origin/topic"] {
+            #expect(try await repo.git(["rev-parse", "refs/heads/\(name)"]).trimmedStdout == original)
+        }
+    }
+
+    @Test("stale local branches are refused for both checkout and worktree creation",
+          arguments: ["topic", "origin/topic"])
+    func staleLocalBranchCannotFallBackToRemote(name: String) async throws {
+        let fixture = try await Fixture(remote: "origin", branch: "topic")
+        defer { fixture.cleanUp() }
+        let repo = fixture.git
+        try await repo.git(["branch", name, "main"])
+        await fixture.service.open(directory: repo.repository)
+        let branch = try #require(fixture.service.localBranches.first { $0.name == name })
+        let main = try #require(fixture.service.mainWorktree)
+        let request = try fixture.request(for: branch)
+
+        // While it exists, the local branch wins even when its full display name
+        // is identical to a remote branch's display name.
+        await fixture.service.checkout(branch: branch, in: main)
+        #expect(fixture.service.mainWorktree?.branchRef == branch.refName)
+        #expect(fixture.service.mainWorktree?.head == branch.objectName)
+
+        try await repo.git(["switch", "main"])
+        try await repo.git(["branch", "-D", "--", name])
+        await fixture.service.checkout(branch: branch, in: main)
+        #expect(fixture.service.lastError?.title == "Could Not Check Out Branch")
+        #expect(try await repo.git(["symbolic-ref", "HEAD"]).trimmedStdout == main.branchRef)
+        #expect(try await repo.git(["rev-parse", "HEAD"]).trimmedStdout == main.head)
+
+        #expect(await fixture.service.createWorktree(request) == nil)
+        #expect(fixture.service.lastError?.title == "Could Not Create Worktree")
+        #expect(!FileManager.default.fileExists(atPath: request.path.path))
+        #expect(try await repo.git(["for-each-ref", "--format=%(refname)", branch.refName]).trimmedStdout.isEmpty)
+    }
+
+    @Test("a new worktree attaches the selected local branch when the name matches a remote")
+    func worktreeAttachesLocalCollision() async throws {
+        let fixture = try await Fixture(remote: "origin", branch: "topic")
+        defer { fixture.cleanUp() }
+        let repo = fixture.git
+        try await repo.git(["branch", "origin/topic", "main"])
+        await fixture.service.open(directory: repo.repository)
+        let local = try #require(fixture.service.localBranches.first { $0.name == "origin/topic" })
+        let remote = try fixture.remoteBranch("origin/topic")
+        #expect(local.objectName != remote.objectName)
+        let request = try fixture.request(for: local)
+
+        let created = try #require(await fixture.service.createWorktree(request))
+
+        #expect(created.branchRef == local.refName)
+        #expect(created.head == local.objectName)
+        #expect(!created.isDetached)
+        #expect(try String(contentsOf: created.path.appendingPathComponent("README.md"),
+                           encoding: .utf8) == "hello\n")
+    }
+
     @Test("selected remote creates an attached tracking branch under the configured root",
           arguments: [false, true])
     func trackingBranch(customRoot: Bool) async throws {

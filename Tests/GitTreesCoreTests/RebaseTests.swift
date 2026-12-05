@@ -8,6 +8,30 @@ import Testing
     .enabled(if: FileManager.default.isExecutableFile(atPath: GitProcessRunner.defaultExecutablePath))
 )
 struct RebaseTests {
+    @Test("ordinary merge and rebase refuse a branch checkout made outside the app",
+          arguments: [false, true])
+    func rejectsStaleCheckedOutBranch(rebase: Bool) async throws {
+        let fixture = try await MergeTests.Fixture()
+        defer { fixture.cleanUp() }
+        let work = fixture.work
+        try await fixture.branchAddingFile("base", named: "base.txt", contents: "base\n")
+        let base = try #require(fixture.branch(named: "base"))
+        let before = try await fixture.git(["rev-parse", "HEAD"], in: work)
+        try await fixture.git(["switch", "-c", "elsewhere"], in: work)
+        #expect(fixture.service.selectedWorktree?.branchName == "main")
+
+        if rebase {
+            await fixture.service.rebase(onto: base)
+        } else {
+            await fixture.service.merge(base)
+        }
+
+        #expect(fixture.service.lastError?.message.contains("checked-out branch") == true)
+        #expect(try await fixture.git(["branch", "--show-current"], in: work) == "elsewhere")
+        #expect(try await fixture.git(["rev-parse", "HEAD"], in: work) == before)
+        #expect(!fixture.exists("base.txt"))
+    }
+
     @Test("rebase rewrites only the current branch onto the chosen local or remote base",
           arguments: [false, true])
     func direction(remote: Bool) async throws {

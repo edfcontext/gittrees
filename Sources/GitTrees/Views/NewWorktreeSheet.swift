@@ -110,7 +110,7 @@ struct NewWorktreeSheet: View {
             case .existing:
                 Picker("Branch", selection: $existingBranch) {
                     ForEach(availableBranches) { branch in
-                        Text(branch.name).tag(branch.refName)
+                        Text(branchLabel(branch, among: availableBranches)).tag(branch.refName)
                     }
                 }
                 .disabled(availableBranches.isEmpty)
@@ -167,8 +167,8 @@ struct NewWorktreeSheet: View {
                     if let commit = preselectedCommit {
                         Text("\(commit.abbreviatedHash) — \(commit.subject)").tag(commit.hash)
                     }
-                    ForEach(startPointOptions, id: \.self) { name in
-                        Text(RefName.shortenLocal(name)).tag(name)
+                    ForEach(startPointOptions) { branch in
+                        Text(branchLabel(branch, among: startPointOptions)).tag(branch.refName)
                     }
                 }
             }
@@ -309,10 +309,15 @@ struct NewWorktreeSheet: View {
         )
     }
 
-    private var startPointOptions: [String] {
-        let locals = service.localBranches.map(\.name)
-        let remotes = preferences.showRemoteBranches ? service.remoteBranches.map(\.refName) : []
-        return locals + remotes
+    private var startPointOptions: [Branch] {
+        service.localBranches + (preferences.showRemoteBranches ? service.remoteBranches : [])
+    }
+
+    private func branchLabel(_ branch: Branch, among branches: [Branch]) -> String {
+        guard branches.contains(where: { $0.name == branch.name && $0.kind != branch.kind }) else {
+            return branch.name
+        }
+        return branch.kind == .local ? "\(branch.name) (local)" : "\(branch.name) (remote)"
     }
 
     private var selectedRemoteStartPoint: Branch? {
@@ -448,12 +453,12 @@ struct NewWorktreeSheet: View {
     /// The branch of the selected worktree is the most likely base, falling back to a
     /// conventional default branch and then to whatever exists.
     private var defaultStartPoint: String {
-        if let current = service.selectedWorktree?.branchName { return current }
-        let names = service.localBranches.map(\.name)
-        for candidate in ["main", "master", "develop"] where names.contains(candidate) {
-            return candidate
+        if let current = service.selectedWorktree?.branchRef { return current }
+        let branches = service.localBranches
+        for candidate in ["main", "master", "develop"] {
+            if let branch = branches.first(where: { $0.name == candidate }) { return branch.refName }
         }
-        return names.first ?? ""
+        return branches.first?.refName ?? ""
     }
 
     private func refreshSuggestedLocation() {

@@ -202,6 +202,8 @@ struct WorktreeHeaderBar: View {
     let onCreatePullRequest: () -> Void
 
     @State private var confirmingForcePush = false
+    @State private var preparingForcePush = false
+    @State private var forcePushPlan: ForcePushPlan?
     @State private var showingBranchIntegration = false
     @State private var copiedPath = false
 
@@ -256,7 +258,7 @@ struct WorktreeHeaderBar: View {
         .padding(.vertical, 8)
     }
 
-    /// The main worktree's branch is a menu: switching it is `git checkout` in that
+    /// The main worktree's branch is a menu: switching it is `git switch` in that
     /// directory. Linked worktrees keep a static title — they exist for one branch.
     @ViewBuilder
     private var branchTitle: some View {
@@ -383,8 +385,16 @@ struct WorktreeHeaderBar: View {
                     Task { await service.push(setUpstream: service.selectedBranchNeedsUpstream) }
                 }
                 Divider()
-                Button("Force Push (With Lease)…") { confirmingForcePush = true }
-                    .help("Needed after an amend or rebase rewrote this branch. Uses --force-with-lease, so Git refuses if the remote moved since your last fetch.")
+                Button("Force Push (With Lease)…") {
+                    preparingForcePush = true
+                    Task {
+                        defer { preparingForcePush = false }
+                        forcePushPlan = await service.prepareForcePush(for: worktree)
+                        confirmingForcePush = forcePushPlan != nil
+                    }
+                }
+                .disabled(preparingForcePush || worktree.isDetached || service.activeOperation != nil)
+                .help("Review the exact remote commit that the force push will replace.")
             } primaryAction: {
                 Task { await service.push(setUpstream: service.selectedBranchNeedsUpstream) }
             }
@@ -393,16 +403,17 @@ struct WorktreeHeaderBar: View {
             .disabled(!worktree.isWorkingCopyAvailable)
             .help(pushHelp)
             .confirmationDialog(
-                "Force push \(worktree.branchName ?? "this branch")?",
+                "Force push to \(forcePushPlan?.destinationName ?? "the remote branch")?",
                 isPresented: $confirmingForcePush,
-                titleVisibility: .visible
-            ) {
+                titleVisibility: .visible,
+                presenting: forcePushPlan
+            ) { plan in
                 Button("Force Push", role: .destructive) {
-                    Task { await service.push(forceWithLease: true) }
+                    Task { await service.forcePush(plan) }
                 }
                 Button("Cancel", role: .cancel) {}
-            } message: {
-                Text("This overwrites the branch on the remote with your local history — needed after an amend or rebase. It uses --force-with-lease, so it is refused if the remote has moved since your last fetch.")
+            } message: { plan in
+                Text("This replaces the remote branch only if it still points to \(plan.expectedCommit.prefix(12)) “\(plan.expectedSubject)”. Review that commit before overwriting the branch.")
             }
 
             Button("Merge / Rebase…") {
@@ -624,8 +635,9 @@ struct InactiveBranchView: View {
                 Task { await service.checkout(branch: branch, in: worktree) }
             }
             .disabled(!canCheckoutInMain)
-            .help(service.mainWorktree.map { "Runs git checkout in \($0.path.path)" }
-                  ?? "The repository has no main worktree.")
+            .help(branch.kind == .remote
+                  ? "Creates a local branch tracking \(branch.name) in the main worktree."
+                  : "Switches the main worktree to \(branch.name).")
         }
     }
 

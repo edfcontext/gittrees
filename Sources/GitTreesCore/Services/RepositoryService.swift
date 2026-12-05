@@ -937,7 +937,7 @@ public final class RepositoryService {
               let localName = Self.localName(forRemoteBranch: branch.refName) else {
             return worktree(for: branch) == nil
                 ? .existingBranch(branch.name)
-                : .newBranch(name: "", startPoint: branch.name)
+                : .newBranch(name: "", startPoint: branch.refName)
         }
 
         let names = localBranches.map(\.name)
@@ -1046,7 +1046,7 @@ public final class RepositoryService {
         let created: Worktree?? = await withOperation(label: label, worktree: source) { [client] in
             let repositoryDirectory = repository.commandDirectory
 
-            guard let stash = try await client.stashPush(
+            guard let stash = try await client.stashPushForTransfer(
                 worktree: source.path,
                 message: "GitTrees: \(request.checkoutName)"
             ) else {
@@ -1067,7 +1067,7 @@ public final class RepositoryService {
                 try await Self.addWorktree(resolved, in: repository, using: client)
             } catch {
                 try await client.stashApply(worktree: source.path, stash: stash, restoringIndex: true)
-                try await Self.dropStash(stash, in: repositoryDirectory, using: client)
+                try await client.stashDrop(repository: repositoryDirectory, commit: stash)
                 throw error
             }
 
@@ -1103,7 +1103,7 @@ public final class RepositoryService {
                 }
             }
 
-            try await Self.dropStash(stash, in: repositoryDirectory, using: client)
+            try await client.stashDrop(repository: repositoryDirectory, commit: stash)
         } onFailure: { error in
             PresentableError(title: "Could Not Move Changes", error: error)
         } thenReturning: { [weak self] () -> Worktree? in
@@ -1145,22 +1145,6 @@ public final class RepositoryService {
                 at: hash
             )
         }
-    }
-
-    /// Removes a stash entry once its contents are safely somewhere else.
-    ///
-    /// A stash that has already gone is not an error: the entry is only ever dropped
-    /// after the changes have landed, so the outcome the caller wanted already holds.
-    private nonisolated static func dropStash(
-        _ stash: String,
-        in repositoryDirectory: URL,
-        using client: GitClient
-    ) async throws {
-        guard let selector = try await client.stashSelector(
-            repository: repositoryDirectory,
-            forCommit: stash
-        ) else { return }
-        try await client.stashDrop(repository: repositoryDirectory, selector: selector)
     }
 
     /// Reads the worktree's status so the caller can warn before a destructive removal.
@@ -1316,26 +1300,15 @@ public final class RepositoryService {
         guard claim(worktree) else { return }
         defer { release(worktree) }
 
-        let trackingLocalName = branch.kind == .remote
-            ? Self.localName(forRemoteBranch: branch.refName)
-            : nil
-        let existingLocalBranch = trackingLocalName.flatMap { name in
-            localBranches.first(where: { $0.name == name })
-        }
+        let mode = suggestedWorktreeMode(for: branch)
 
         _ = await withOperation(label: "Checking out \(branch.name)…", worktree: worktree) { [client] in
-            if let trackingLocalName {
-                if let existingLocalBranch {
-                    try await client.checkout(worktree: worktree.path, branch: existingLocalBranch.name)
-                } else {
-                    try await client.checkoutTrackingBranch(
-                        worktree: worktree.path,
-                        localBranch: trackingLocalName,
-                        remoteRef: branch.refName
-                    )
-                }
-            } else {
+            if branch.kind == .local {
                 try await client.checkout(worktree: worktree.path, branch: branch.name)
+            } else if case .newBranch(let name, let remoteRef) = mode, !name.isEmpty {
+                try await client.checkoutTrackingBranch(worktree: worktree.path, localBranch: name, remoteRef: remoteRef)
+            } else {
+                throw GitError.invalidReferenceName(name: branch.refName)
             }
         } onFailure: { error in
             PresentableError(title: "Could Not Check Out Branch", error: error)
@@ -1349,8 +1322,7 @@ public final class RepositoryService {
     }
 
     /// `refs/remotes/origin/feature/x` maps to the conventional local name
-    /// `feature/x`. A malformed or non-remote ref returns nil and keeps the existing
-    /// checkout path as a fallback.
+    /// `feature/x`. A malformed or non-remote ref returns nil.
     private nonisolated static func localName(forRemoteBranch refName: String) -> String? {
         guard refName.hasPrefix(RefName.remotePrefix) else { return nil }
         let components = refName.dropFirst(RefName.remotePrefix.count).split(separator: "/")
@@ -1787,7 +1759,7 @@ public final class RepositoryService {
     @discardableResult
     /// `amend` rewrites the previous commit instead of adding one — for a wrong message or
     /// a file left out. It rewrites history, so an already-pushed branch then needs a
-    /// force-push (`push(forceWithLease:)`).
+    /// force push.
     public func commit(message: String, amend: Bool = false) async -> Bool {
         guard let worktree = selectedWorktree else { return false }
         let trimmed = message.trimmingCharacters(in: .whitespacesAndNewlines)
@@ -1921,13 +1893,15 @@ public final class RepositoryService {
     /// conflicted files land in the Changes list, where Use Mine / Use Theirs / Discard
     /// resolve them individually and Abort Merge puts the branch back as it was.
     public func merge(_ branch: Branch, noFastForward: Bool = false) async {
-        guard canMerge, let current = selectedWorktree?.branchName else { return }
+        guard canMerge, let current = selectedWorktree?.branchName,
+              let currentRef = selectedWorktree?.branchRef else { return }
         await runRemoteOperation(
             label: "Merging \(branch.name) into \(current)…",
             title: "Could Not Merge \(branch.name) into \(current)"
         ) { [client] worktree in
             try await client.merge(
                 worktree: worktree.path,
+                currentRef: currentRef,
                 ref: branch.refName,
                 noFastForward: noFastForward
             )
@@ -1938,12 +1912,13 @@ public final class RepositoryService {
     /// Refresh on failure too, so a stopped rebase exposes Continue, Skip and Abort.
     public func rebase(onto branch: Branch) async {
         // Git checks the live worktree with --no-autostash; cached status may lag a commit.
-        guard canMerge, let current = selectedWorktree?.branchName else { return }
+        guard canMerge, let current = selectedWorktree?.branchName,
+              let currentRef = selectedWorktree?.branchRef else { return }
         await runRemoteOperation(
             label: "Rebasing \(current) onto \(branch.name)…",
             title: "Could Not Rebase \(current) onto \(branch.name)"
         ) { [client] worktree in
-            try await client.rebase(worktree: worktree.path, onto: branch.refName)
+            try await client.rebase(worktree: worktree.path, currentRef: currentRef, onto: branch.refName)
         }
     }
 
@@ -2009,7 +1984,7 @@ public final class RepositoryService {
                 )
             }
 
-            guard let stash = try await client.stashPush(
+            guard let stash = try await client.stashPushForTransfer(
                 worktree: path,
                 message: "GitTrees: stash & apply"
             ) else {
@@ -2037,7 +2012,7 @@ public final class RepositoryService {
                         return .recovery(output: Self.diagnosticOutput(pullError), stash: stash, error: issue)
                     }
                     do {
-                        try await Self.dropStash(stash, in: path, using: client)
+                        try await client.stashDrop(repository: path, commit: stash)
                     } catch {
                         let issue = Self.stashRecoveryError(
                             title: "Pull Failed — Changes Restored",
@@ -2071,7 +2046,7 @@ public final class RepositoryService {
             }
 
             do {
-                try await Self.dropStash(stash, in: path, using: client)
+                try await client.stashDrop(repository: path, commit: stash)
             } catch {
                 let issue = Self.stashRecoveryError(
                     title: "Changes Restored — Stash Kept",
@@ -2188,7 +2163,7 @@ public final class RepositoryService {
     public func dropStash(_ stash: Stash) async {
         guard let repository else { return }
         _ = await withOperation(label: "Dropping stash…") { [client] in
-            try await Self.dropStash(stash.commit, in: repository.commandDirectory, using: client)
+            try await client.stashDrop(repository: repository.commandDirectory, commit: stash.commit)
         } onFailure: { error in
             PresentableError(title: "Could Not Drop Stash", error: error)
         } thenReturning: { [weak self] in
@@ -2315,10 +2290,7 @@ public final class RepositoryService {
     }
 
     /// Pushes, publishing the branch when it has no upstream yet.
-    /// `forceWithLease` is what makes a branch pushable again after an amend or a rebase
-    /// rewrote it. It is `--force-with-lease`, never a bare force: Git refuses if the
-    /// remote has moved since the last fetch, so someone else's commits cannot be erased.
-    public func push(setUpstream: Bool = false, forceWithLease: Bool = false) async {
+    public func push(setUpstream: Bool = false) async {
         // Publishing needs a named remote; an ordinary push can fall back to Git's own
         // tracking configuration.
         let remote = setUpstream ? remoteForPublishing : selectedRemote
@@ -2331,15 +2303,34 @@ public final class RepositoryService {
             return
         }
         await runRemoteOperation(
-            label: forceWithLease ? "Force-pushing…" : "Pushing…",
+            label: "Pushing…",
             title: "Push Failed"
         ) { [client] worktree in
             try await client.push(
                 worktree: worktree.path,
                 remote: remote,
-                setUpstream: setUpstream,
-                forceWithLease: forceWithLease
+                setUpstream: setUpstream
             )
+        }
+    }
+
+    public func prepareForcePush(for worktree: Worktree) async -> ForcePushPlan? {
+        guard selectedWorktree == worktree, let ref = worktree.branchRef else { return nil }
+        do {
+            return try await client.forcePushPlan(worktree: worktree.path, sourceRef: ref, remote: selectedRemote)
+        } catch {
+            lastError = PresentableError(title: "Could Not Prepare Force Push", error: error)
+            return nil
+        }
+    }
+
+    public func forcePush(_ plan: ForcePushPlan) async {
+        guard selectedWorktree?.path == plan.worktree else {
+            lastError = PresentableError(title: "Force Push Failed", error: GitError.forcePushSelectionChanged)
+            return
+        }
+        await runRemoteOperation(label: "Force-pushing…", title: "Force Push Failed") { [client] _ in
+            try await client.forcePush(plan)
         }
     }
 

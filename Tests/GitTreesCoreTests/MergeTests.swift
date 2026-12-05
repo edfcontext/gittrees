@@ -208,6 +208,58 @@ struct MergeTests {
         #expect(resolved == "line1\nline2\nFEATURE-3\n")
     }
 
+    enum DeleteConflictAction: CaseIterable {
+        case mine, theirs, restoreFromBranch
+    }
+
+    @Test("modify/delete conflict actions keep the chosen file or deletion",
+          arguments: [false, true], DeleteConflictAction.allCases)
+    func resolveModifyDeleteConflict(deletedOnMain: Bool, action: DeleteConflictAction) async throws {
+        let fixture = try await Fixture()
+        defer { fixture.cleanUp() }
+        let work = fixture.work
+        let modified = "modified contents\n"
+        try await fixture.git(["switch", "-c", "feature"], in: work)
+        if deletedOnMain {
+            try fixture.write(modified, to: "file.txt")
+            try await fixture.git(["commit", "-qam", "modify file"], in: work)
+        } else {
+            try await fixture.git(["rm", "--", "file.txt"], in: work)
+            try await fixture.git(["commit", "-qm", "delete file"], in: work)
+        }
+        try await fixture.git(["switch", "main"], in: work)
+        if deletedOnMain {
+            try await fixture.git(["rm", "--", "file.txt"], in: work)
+            try await fixture.git(["commit", "-qm", "delete file"], in: work)
+        } else {
+            try fixture.write(modified, to: "file.txt")
+            try await fixture.git(["commit", "-qam", "modify file"], in: work)
+        }
+        try await fixture.fullRefresh()
+        let feature = try #require(fixture.branch(named: "feature"))
+        await fixture.service.merge(feature)
+        try await fixture.waitUntil { !fixture.service.status.conflicts.isEmpty }
+        let conflict = try #require(fixture.service.status.conflicts.first)
+        #expect(conflict.rawXY == (deletedOnMain ? "DU" : "UD"))
+        // The merge itself reported the expected conflict. Check for a new resolution error.
+        fixture.service.lastError = nil
+
+        switch action {
+        case .mine: await fixture.service.resolveConflicts([conflict], keeping: .mine)
+        case .theirs: await fixture.service.resolveConflicts([conflict], keeping: .theirs)
+        case .restoreFromBranch: await fixture.service.discardConflicts([conflict])
+        }
+
+        let keepDeletion = action == .theirs ? !deletedOnMain : deletedOnMain
+        #expect(fixture.service.lastError == nil)
+        #expect(try await fixture.git(["ls-files", "--unmerged"], in: work).isEmpty)
+        #expect(fixture.exists("file.txt") == !keepDeletion)
+        let staged = try await fixture.git(["diff", "--cached", "--name-status", "--", "file.txt"], in: work)
+        let expected = action == .theirs ? (deletedOnMain ? "A\tfile.txt" : "D\tfile.txt") : ""
+        #expect(staged == expected)
+        if !keepDeletion { #expect(try fixture.fileContents() == modified) }
+    }
+
     @Test("Abort Merge puts the branch back as it was")
     func abortRestoresTheBranch() async throws {
         let fixture = try await Fixture()

@@ -132,7 +132,7 @@ environment overrides still take precedence. Git LFS must be installed separatel
 - **Worktrees** — path, branch, HEAD, detached, locked and prunable state. Create from
   an existing branch or with a new branch (`git worktree add -b`), lock/unlock, prune
   stale metadata, and remove. The main worktree's branch can be switched with
-  `git checkout` — from its header, its context menu, or Repository → Switch Main
+  `git switch` — from its header, its context menu, or Repository → Switch Main
   Worktree Branch. A branch already checked out in another worktree is offered but
   disabled; Git would refuse it. Missing or prunable checkouts show their condition in
   the detail pane without repeated error alerts, including when the folder remains
@@ -144,7 +144,8 @@ environment overrides still take precedence. Git LFS must be installed separatel
   with no worktree offers *Create Worktree*, *Checkout in Main Worktree*, and
   *Delete Branch…* in its right-click menu. Deletion checks for unmerged work unless
   you explicitly choose *Delete even if not fully merged*. Branches checked out in
-  any worktree are protected, and remote branches are kept.
+  any worktree are protected, and remote branches are kept. Checking out a remote
+  branch creates a local tracking branch under an available name.
 - **History** — a flat commit list for the selected worktree. Selecting a commit shows
   its message, the files it changed, and a unified diff of the selected file (`git show`).
   Select a commit and choose **Create Worktree at Commit…** (also in its right-click

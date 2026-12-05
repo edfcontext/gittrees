@@ -67,8 +67,15 @@ public enum GitError: Error, LocalizedError, Sendable {
     case unexpectedOutput(reason: String, arguments: [String])
     /// A destructive operation was already running against the same worktree.
     case operationInProgress(path: String)
-    /// The branch or upstream changed after the rebase was reviewed.
-    case rebaseSelectionChanged
+    /// The branch or upstream changed after the operation was reviewed.
+    case branchIntegrationSelectionChanged
+    case worktreeCheckoutIncomplete(path: String, reason: String, cleanup: String)
+    case conflictSelectionChanged(String)
+    case unsafeDiscardPath(String)
+    case unsafeStashDeletion
+    case stashTransferUnavailable
+    case forcePushDestinationUnavailable
+    case forcePushSelectionChanged
     /// A transfer of uncommitted changes was asked for in a worktree that has none.
     case noLocalChanges(path: String)
     /// A stash that was removed before an operation began.
@@ -95,8 +102,22 @@ public enum GitError: Error, LocalizedError, Sendable {
             return "Unexpected output from git: \(reason)"
         case .operationInProgress(let path):
             return "Another operation is already running in \(path)."
-        case .rebaseSelectionChanged:
-            return "The checked-out branch or the rebase base’s upstream has changed. Reopen Merge / Rebase and review the branches."
+        case .branchIntegrationSelectionChanged:
+            return "The checked-out branch or the selected base’s upstream has changed. Reopen Merge / Rebase and review the branches."
+        case .worktreeCheckoutIncomplete(let path, let reason, let cleanup):
+            return "Could not finish checking out the branch at \(path). Review that location before retrying.\n\n\(reason)\n\nCleanup failed: \(cleanup)"
+        case .conflictSelectionChanged(let path):
+            return "“\(path)” is no longer conflicted. Refresh Changes and review the file."
+        case .unsafeDiscardPath(let path):
+            return "GitTrees can only discard individual files. Review “\(path)” separately."
+        case .unsafeStashDeletion:
+            return "GitTrees could not safely remove this stash. Refresh the stash list and review it in Git."
+        case .stashTransferUnavailable:
+            return "Git reported saving the changes, but the temporary stash is no longer listed. Refresh the stash list before trying again."
+        case .forcePushDestinationUnavailable:
+            return "Force push requires one configured push destination and a fetched remote branch to review."
+        case .forcePushSelectionChanged:
+            return "The branch, its tip or the push remote changed. Reopen Force Push and review the destination."
         case .noLocalChanges(let path):
             return "There are no uncommitted changes in \(path) to move."
         case .stashUnavailable(let commit):

@@ -1,3 +1,4 @@
+import Darwin
 import Foundation
 
 /// The single place where Git argument vectors are constructed.
@@ -94,13 +95,53 @@ public final class GitClient: Sendable {
         return try WorktreeParser.parse(result.stdout)
     }
 
-    /// `git worktree add <path> <branch>` — check out an existing branch in a new worktree.
+    /// Attach an existing branch without letting worktree add reinterpret its short name.
     public func createWorktree(
         repository: URL,
         path: URL,
         checkingOut branch: String
     ) async throws {
-        _ = try await run(["worktree", "add", path.path, branch], in: repository)
+        try await validateReferenceName(branch, prefix: RefName.localPrefix, in: repository)
+        let ref = RefName.localPrefix + branch
+        let commit = try await run(["show-ref", "--verify", "--hash", "--", ref], in: repository).trimmedStdout
+        let pathExisted = FileManager.default.fileExists(atPath: path.path)
+
+        // Start from the exact local commit. Run checkout hooks only for the final switch.
+        _ = try await run(
+            ["-c", "core.hooksPath=/dev/null", "worktree", "add", "--detach", "--", path.path, commit],
+            in: repository
+        )
+        do {
+            try await checkout(worktree: path, branch: branch)
+        } catch {
+            let checkoutError = error
+            let cleanup: String?
+            do {
+                let head = try await run(
+                    ["symbolic-ref", "--quiet", "HEAD"], in: path, acceptableExitCodes: [0, 1]
+                )
+                let status = try await run(
+                    ["status", "--porcelain", "-z", "--untracked-files=all", "--ignored=matching"], in: path
+                )
+                if head.exitCode == 0 || !status.stdout.isEmpty {
+                    cleanup = "The worktree was kept because it has an attached branch or local changes."
+                } else {
+                    try await removeWorktree(repository: repository, path: path)
+                    if pathExisted {
+                        try FileManager.default.createDirectory(at: path, withIntermediateDirectories: false)
+                    }
+                    cleanup = nil
+                }
+            } catch {
+                cleanup = error.localizedDescription
+            }
+            if let cleanup {
+                throw GitError.worktreeCheckoutIncomplete(
+                    path: path.path, reason: checkoutError.localizedDescription, cleanup: cleanup
+                )
+            }
+            throw checkoutError
+        }
     }
 
     /// `git worktree add -b <newBranch> <path> [<startPoint>]` — branch and worktree at once.
@@ -224,12 +265,12 @@ public final class GitClient: Sendable {
         return result.exitCode == 0 && !result.trimmedStdout.isEmpty
     }
 
-    /// `git checkout <branch>` inside an existing worktree.
+    /// Switch to an existing local branch, with remote guessing and detached checkout disabled.
     ///
     /// Git refuses when the branch is already checked out elsewhere; that refusal is
     /// surfaced as a normal error rather than worked around.
     public func checkout(worktree: URL, branch: String) async throws {
-        _ = try await run(["checkout", branch], in: worktree)
+        _ = try await run(["switch", "--no-guess", "--", branch], in: worktree)
     }
 
     /// Creates a local branch that tracks a remote branch, then checks it out.
@@ -241,7 +282,7 @@ public final class GitClient: Sendable {
         remoteRef: String
     ) async throws {
         _ = try await run(
-            ["checkout", "--track", "-b", localBranch, remoteRef],
+            ["switch", "--track", "--create", localBranch, "--", remoteRef],
             in: worktree
         )
     }
@@ -464,6 +505,8 @@ public final class GitClient: Sendable {
             case .theirs: "--theirs"
             }
         }
+
+        var indexStage: Int { self == .ours ? 2 : 3 }
     }
 
     /// What long-running operation, if any, a conflict is currently part of.
@@ -494,15 +537,42 @@ public final class GitClient: Sendable {
     /// is no longer unmerged. Reads the chosen stage from the index, so it needs no
     /// in-progress merge.
     public func resolveConflict(worktree: URL, path: String, keeping side: ConflictSide) async throws {
-        _ = try await run(["checkout", side.flag, "--", path], in: worktree)
-        _ = try await run(["add", "--", path], in: worktree)
+        let stages = try await conflictStages(worktree: worktree, path: path)
+        if stages.contains(side.indexStage) {
+            _ = try await run(["--literal-pathspecs", "checkout", side.flag, "--", path], in: worktree)
+            try await stage(worktree: worktree, paths: [path])
+        } else {
+            try await stageConflictDeletion(worktree: worktree, path: path)
+        }
     }
 
     /// Resolves one conflicted path by restoring the branch's committed version (`HEAD`),
     /// discarding both conflicting sides for that file, then staging it.
     public func discardConflict(worktree: URL, path: String) async throws {
-        _ = try await run(["checkout", "HEAD", "--", path], in: worktree)
-        _ = try await run(["add", "--", path], in: worktree)
+        _ = try await conflictStages(worktree: worktree, path: path)
+        if try await pathsInHead(worktree: worktree, paths: [path]).contains(path) {
+            _ = try await run(
+                ["--literal-pathspecs", "restore", "--source=HEAD", "--staged", "--worktree", "--", path],
+                in: worktree
+            )
+        } else {
+            try await stageConflictDeletion(worktree: worktree, path: path)
+        }
+    }
+
+    private func conflictStages(worktree: URL, path: String) async throws -> Set<Int> {
+        let result = try await run(["--literal-pathspecs", "ls-files", "--unmerged", "-z", "--", path], in: worktree)
+        let stages = Set(result.stdoutText.split(separator: "\0").compactMap { entry -> Int? in
+            let fields = entry.split(separator: "\t", maxSplits: 1, omittingEmptySubsequences: false)
+            guard fields.count == 2, fields[1].utf8.elementsEqual(path.utf8) else { return nil }
+            return fields[0].split(separator: " ").last.flatMap { Int($0) }
+        })
+        guard !stages.isEmpty else { throw GitError.conflictSelectionChanged(path) }
+        return stages
+    }
+
+    private func stageConflictDeletion(worktree: URL, path: String) async throws {
+        _ = try await run(["--literal-pathspecs", "rm", "--force", "--", path], in: worktree)
     }
 
     /// Aborts the in-progress merge or rebase, returning the worktree to the branch as it
@@ -700,6 +770,22 @@ public final class GitClient: Sendable {
         return after
     }
 
+    /// Give temporary stashes a unique message so concurrent pushes cannot make a
+    /// transfer apply or clean up another worktree's stash.
+    func stashPushForTransfer(worktree: URL, message: String) async throws -> String? {
+        let marker = "[\(UUID().uuidString)]"
+        let pushed = try await run(
+            ["stash", "push", "--include-untracked", "--message", "\(message) \(marker)"], in: worktree
+        )
+        let result = try await run(["stash", "list", "--format=%H%x00%gs"], in: worktree)
+        for record in result.stdoutText.split(separator: "\n") {
+            let fields = record.split(separator: "\0", maxSplits: 1)
+            if fields.count == 2, fields[1].hasSuffix(marker) { return String(fields[0]) }
+        }
+        if pushed.stdoutText.contains(marker) { throw GitError.stashTransferUnavailable }
+        return nil
+    }
+
     /// `git stash apply [--index] <commit>` — restores a stash into `worktree`.
     ///
     /// `restoringIndex` reproduces which files were staged. Git refuses it in cases it
@@ -711,11 +797,17 @@ public final class GitClient: Sendable {
         _ = try await run(arguments, in: worktree)
     }
 
-    /// `git stash drop <stash@{n}>`. Takes a reflog selector, which `stashSelector`
-    /// resolves from a commit hash: `drop` is the one stash command that cannot take a
-    /// raw commit, because it deletes a reflog entry rather than a commit.
-    public func stashDrop(repository: URL, selector: String) async throws {
-        _ = try await run(["stash", "drop", "--quiet", selector], in: repository)
+    /// Remove a reflog entry by commit while holding the same lock Git uses to modify it.
+    public func stashDrop(repository: URL, commit: String) async throws {
+        let storage = try await run(
+            ["config", "--get", "extensions.refStorage"], in: repository, acceptableExitCodes: [0, 1]
+        ).trimmedStdout
+        guard storage.isEmpty || storage == "files" else { throw GitError.unsafeStashDeletion }
+        let directory = try await run(
+            ["rev-parse", "--path-format=absolute", "--git-common-dir"], in: repository
+        ).trimmedStdout
+        try Task.checkCancellation()
+        try StashReflog.remove(commit: commit, from: URL(fileURLWithPath: directory, isDirectory: true))
     }
 
     /// The `stash@{n}` selector currently pointing at `commit`, or nil if it is gone.
@@ -760,17 +852,17 @@ public final class GitClient: Sendable {
     /// Stages whole files. Hunk and line staging are deliberately out of scope.
     public func stage(worktree: URL, paths: [String]) async throws {
         guard !paths.isEmpty else { return }
-        _ = try await run(["add", "--"] + paths, in: worktree)
+        _ = try await run(["--literal-pathspecs", "add", "--"] + paths, in: worktree)
     }
 
     public func unstage(worktree: URL, paths: [String]) async throws {
         guard !paths.isEmpty else { return }
         if try await hasCommits(worktree: worktree) {
-            _ = try await run(["restore", "--staged", "--"] + paths, in: worktree)
+            _ = try await run(["--literal-pathspecs", "restore", "--staged", "--"] + paths, in: worktree)
         } else {
             // Before the first commit there is no HEAD to restore from; removing the
             // path from the index is the equivalent operation.
-            _ = try await run(["rm", "--cached", "--quiet", "--"] + paths, in: worktree)
+            _ = try await run(["--literal-pathspecs", "rm", "--cached", "--quiet", "--"] + paths, in: worktree)
         }
     }
 
@@ -791,7 +883,7 @@ public final class GitClient: Sendable {
     /// Unified diff for one path. `staged` selects `--cached` (index vs HEAD) instead of
     /// the working tree vs index comparison.
     public func diff(worktree: URL, path: String, staged: Bool, contextLines: Int = 3) async throws -> String {
-        var arguments = ["diff", "--no-color", "--no-ext-diff", "-U\(contextLines)"]
+        var arguments = ["--literal-pathspecs", "diff", "--no-color", "--no-ext-diff", "-U\(contextLines)"]
         if staged { arguments.append("--cached") }
         arguments.append(contentsOf: ["--", path])
         let result = try await run(arguments, in: worktree)
@@ -837,27 +929,42 @@ public final class GitClient: Sendable {
     /// when it was staged, and from disk either way.
     public func discardChanges(worktree: URL, paths: [String]) async throws {
         guard !paths.isEmpty else { return }
+        // Git reports an embedded repository as a single directory entry.
+        let root = worktree.resolvingSymlinksInPath().standardizedFileURL
+        let files = try paths.map { path in
+            let components = path.split(separator: "/", omittingEmptySubsequences: false)
+            guard components.allSatisfy({ !$0.isEmpty && $0 != "." && $0 != ".." && $0.lowercased() != ".git" }) else {
+                throw GitError.unsafeDiscardPath(path)
+            }
+            let file = root.appendingPathComponent(path)
+            let parent = file.deletingLastPathComponent()
+            guard parent.resolvingSymlinksInPath().path == parent.path else {
+                throw GitError.unsafeDiscardPath(path)
+            }
+            if let attributes = try? FileManager.default.attributesOfItem(atPath: file.path),
+               attributes[.type] as? FileAttributeType == .typeDirectory {
+                throw GitError.unsafeDiscardPath(path)
+            }
+            return file
+        }
         let committed = try await pathsInHead(worktree: worktree, paths: paths)
 
         let tracked = paths.filter { committed.contains($0) }
         if !tracked.isEmpty {
             _ = try await run(
-                ["restore", "--source=HEAD", "--staged", "--worktree", "--"] + tracked,
+                ["--literal-pathspecs", "restore", "--source=HEAD", "--staged", "--worktree", "--"] + tracked,
                 in: worktree
             )
         }
 
-        for path in paths where !committed.contains(path) {
-            // `git rm --force` clears it from the index and deletes it. That fails for a
-            // path that was never staged (it is not in the index), so fall back to
-            // deleting the file itself.
-            let removed = try await run(
-                ["rm", "--force", "--quiet", "--", path],
-                in: worktree,
-                acceptableExitCodes: [0, 1, 128]
+        for (path, file) in zip(paths, files) where !committed.contains(path) {
+            _ = try await run(
+                ["--literal-pathspecs", "rm", "--force", "--quiet", "--ignore-unmatch", "--", path],
+                in: worktree
             )
-            if removed.exitCode != 0 {
-                try? FileManager.default.removeItem(at: worktree.appendingPathComponent(path))
+            // unlink removes only a file or symlink, even if the path has changed since validation.
+            if unlink(file.path) != 0, errno != ENOENT {
+                throw POSIXError(POSIXErrorCode(rawValue: errno) ?? .EIO)
             }
         }
     }
@@ -865,12 +972,11 @@ public final class GitClient: Sendable {
     /// Which of `paths` exist in `HEAD`. Empty before the first commit, when `HEAD` does
     /// not resolve and nothing can have a committed state yet.
     private func pathsInHead(worktree: URL, paths: [String]) async throws -> Set<String> {
+        guard try await hasCommits(worktree: worktree) else { return [] }
         let result = try await run(
-            ["ls-tree", "-r", "-z", "--name-only", "HEAD", "--"] + paths,
-            in: worktree,
-            acceptableExitCodes: [0, 128]
+            ["--literal-pathspecs", "ls-tree", "-r", "-z", "--name-only", "HEAD", "--"] + paths,
+            in: worktree
         )
-        guard result.exitCode == 0 else { return [] }
         return Set(
             result.stdoutText
                 .split(separator: "\0")
@@ -940,22 +1046,30 @@ public final class GitClient: Sendable {
     /// to resolve or abort. Letting it throw also means a genuine failure — an unknown ref,
     /// or local changes that would be overwritten — is still reported rather than silently
     /// mistaken for a conflict.
-    public func merge(worktree: URL, ref: String, noFastForward: Bool = false) async throws -> String {
+    public func merge(worktree: URL, currentRef: String, ref: String, noFastForward: Bool = false) async throws -> String {
         var arguments = ["merge"]
         if noFastForward { arguments.append("--no-ff") }
         arguments.append(ref)
+        try await requireCurrentBranch(currentRef, in: worktree)
         let result = try await run(arguments, in: worktree)
         return result.stdoutText + result.stderrText
     }
 
     /// Replays the current branch onto a fully qualified ref. Keep other branch refs
     /// fixed even if rebase.updateRefs is configured, and require explicit stashing.
-    public func rebase(worktree: URL, onto ref: String) async throws -> String {
+    public func rebase(worktree: URL, currentRef: String, onto ref: String) async throws -> String {
+        try await requireCurrentBranch(currentRef, in: worktree)
         let result = try await run(
             ["-c", "rebase.updateRefs=false", "rebase", "--no-autostash", ref],
             in: worktree
         )
         return result.stdoutText + result.stderrText
+    }
+
+    private func requireCurrentBranch(_ ref: String, in worktree: URL) async throws {
+        let head = try await run(["symbolic-ref", "--quiet", "HEAD"], in: worktree,
+                                 acceptableExitCodes: [0, 1]).trimmedStdout
+        guard head == ref else { throw GitError.branchIntegrationSelectionChanged }
     }
 
     func fetchAndRebase(worktree: URL, currentRef: String, base: Branch) async throws -> String {
@@ -969,18 +1083,14 @@ public final class GitClient: Sendable {
         guard let fields, fields.count == 4, fields[1] == base.upstreamRef,
               fields[1].hasPrefix(RefName.remotePrefix), !fields[2].isEmpty, fields[2] != ".",
               fields[3].hasPrefix(RefName.localPrefix) else {
-            throw GitError.rebaseSelectionChanged
+            throw GitError.branchIntegrationSelectionChanged
         }
 
         // Request the exact server branch so a deleted upstream cannot leave us using a stale ref.
         let fetch = try await run([
             "fetch", "--no-tags", "--refmap=", "--", fields[2], "+\(fields[3]):\(fields[1])"
         ], in: worktree)
-        let head = try await run(["symbolic-ref", "--quiet", "HEAD"], in: worktree,
-                                 acceptableExitCodes: [0, 1]).trimmedStdout
-        guard head == currentRef else { throw GitError.rebaseSelectionChanged }
-
-        let output = try await rebase(worktree: worktree, onto: fields[1])
+        let output = try await rebase(worktree: worktree, currentRef: currentRef, onto: fields[1])
         return fetch.stdoutText + fetch.stderrText + output
     }
 
@@ -994,17 +1104,12 @@ public final class GitClient: Sendable {
     ///
     /// `setUpstream` adds `--set-upstream <remote> <branch>` for a branch that has never
     /// been pushed, which requires knowing which remote to publish to.
-    /// `forceWithLease` sends `--force-with-lease`, which is required after an amend or a
-    /// rebase has rewritten history. Never plain `--force`: the lease makes Git refuse if
-    /// the remote moved since the last fetch, so a colleague's commits cannot be erased.
     public func push(
         worktree: URL,
         remote: String? = nil,
-        setUpstream: Bool = false,
-        forceWithLease: Bool = false
+        setUpstream: Bool = false
     ) async throws -> String {
         var arguments = ["push"]
-        if forceWithLease { arguments.append("--force-with-lease") }
         if setUpstream {
             guard let remote, !remote.isEmpty else {
                 throw GitError.unexpectedOutput(
@@ -1207,6 +1312,7 @@ public final class GitClient: Sendable {
     ) async throws -> String {
         let result = try await run(
             [
+                "--literal-pathspecs",
                 "show",
                 "--no-color",
                 "--no-ext-diff",

@@ -207,7 +207,7 @@ struct WorktreeContextMenu: View {
     }
 }
 
-/// Local branches offered as `git checkout` targets for one worktree.
+/// Local branches offered as `git switch` targets for one worktree.
 ///
 /// The current branch is marked; a branch already live in another worktree is
 /// disabled, matching Git's own rule.

@@ -51,6 +51,49 @@ struct UndoTests {
 
     // MARK: - Discard
 
+    @Test("selected file operations interpret brackets literally")
+    func literalFileSelection() async throws {
+        let fixture = try await MergeTests.Fixture()
+        defer { fixture.cleanUp() }
+        let work = fixture.work
+        let client = GitClient()
+        let selected = "file[1].txt"
+        let neighbor = "file1.txt"
+        for path in [selected, neighbor] { try fixture.write("base\n", to: path) }
+        try await fixture.git(["add", "--", "."], in: work)
+        try await fixture.git(["commit", "-qm", "two files"], in: work)
+        for path in [selected, neighbor] { try fixture.write("changed \(path)\n", to: path) }
+
+        try await client.stage(worktree: work, paths: [selected])
+        #expect(try await client.statusSummary(worktree: work).stagedChanges.map(\.path) == [selected])
+        try await client.stage(worktree: work, paths: [neighbor])
+        try await client.unstage(worktree: work, paths: [selected])
+        #expect(try await client.statusSummary(worktree: work).stagedChanges.map(\.path) == [neighbor])
+        try await client.discardChanges(worktree: work, paths: [selected])
+        #expect(try fixture.fileContents(selected) == "base\n")
+        #expect(try fixture.fileContents(neighbor) == "changed \(neighbor)\n")
+        #expect(try await client.statusSummary(worktree: work).stagedChanges.map(\.path) == [neighbor])
+    }
+
+    @Test("discard rejects an untracked embedded repository before changing other selected files")
+    func discardEmbeddedRepository() async throws {
+        let fixture = try await MergeTests.Fixture()
+        defer { fixture.cleanUp() }
+        let work = fixture.work
+        let nested = work.appendingPathComponent("nested", isDirectory: true)
+        try await fixture.git(["init", "-q", nested.path], in: work)
+        try await fixture.git(["-c", "user.name=Test", "-c", "user.email=test@example.com",
+                               "-c", "commit.gpgsign=false", "commit", "--allow-empty", "-qm", "nested"], in: nested)
+        let head = try await fixture.git(["rev-parse", "HEAD"], in: nested)
+        try fixture.write("keep this edit\n", to: "file.txt")
+        let changes = try await GitClient().status(worktree: work)
+        try #require(changes.map(\.path).sorted() == ["file.txt", "nested/"])
+        await fixture.service.discardChanges(changes)
+        #expect(fixture.service.lastError?.title == "Could Not Discard Changes")
+        #expect(try await fixture.git(["rev-parse", "HEAD"], in: nested) == head)
+        #expect(try fixture.fileContents() == "keep this edit\n")
+    }
+
     @Test("discarding returns a modified file to its committed state")
     func discardModifiedFile() async throws {
         let fixture = try await MergeTests.Fixture()

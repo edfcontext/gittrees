@@ -315,16 +315,40 @@ struct GitClientIntegrationTests {
     func branchAlreadyCheckedOut() async throws {
         let fixture = try await Fixture()
         defer { fixture.cleanUp() }
+        let path = fixture.worktreeRoot("second-main")
 
         // `main` is checked out in the main worktree, so this must fail rather than
         // being worked around.
         await #expect(throws: GitError.self) {
             try await fixture.client.createWorktree(
                 repository: fixture.repository,
-                path: fixture.worktreeRoot("second-main"),
+                path: path,
                 checkingOut: "main"
             )
         }
+        #expect(!FileManager.default.fileExists(atPath: path.path))
+        #expect(try await fixture.client.worktrees(repository: fixture.repository).count == 1)
+    }
+
+    @Test("a failed checkout hook preserves the attached worktree and its files")
+    func failedWorktreeCheckoutHook() async throws {
+        let fixture = try await Fixture()
+        defer { fixture.cleanUp() }
+        try await fixture.git(["branch", "topic"])
+        let hook = fixture.repository.appendingPathComponent(".git/hooks/post-checkout")
+        try await fixture.git(["config", "core.hooksPath", hook.deletingLastPathComponent().path])
+        try "#!/bin/sh\nprintf 'hook output\\n' > hook-output.txt\nexit 1\n".write(
+            to: hook, atomically: true, encoding: .utf8
+        )
+        try FileManager.default.setAttributes([.posixPermissions: 0o755], ofItemAtPath: hook.path)
+        let path = fixture.worktreeRoot("hook checkout")
+
+        await #expect(throws: GitError.self) {
+            try await fixture.client.createWorktree(repository: fixture.repository, path: path, checkingOut: "topic")
+        }
+
+        #expect(try await fixture.git(["symbolic-ref", "HEAD"], in: path).trimmedStdout == "refs/heads/topic")
+        #expect(try String(contentsOf: path.appendingPathComponent("hook-output.txt"), encoding: .utf8) == "hook output\n")
     }
 
     @Test("a worktree whose directory is deleted is reported as prunable, then pruned")
@@ -1039,7 +1063,7 @@ struct GitClientIntegrationTests {
 
         let selector = try await client.stashSelector(repository: fixture.repository, forCommit: commit)
         #expect(selector == "stash@{0}")
-        try await client.stashDrop(repository: fixture.repository, selector: try #require(selector))
+        try await client.stashDrop(repository: fixture.repository, commit: commit)
         #expect(try await client.stashSelector(repository: fixture.repository, forCommit: commit) == nil)
     }
 
@@ -1069,6 +1093,28 @@ struct GitClientIntegrationTests {
         // what keeps a drop from taking the wrong one.
         #expect(try await client.stashSelector(repository: fixture.repository, forCommit: second) == "stash@{0}")
         #expect(try await client.stashSelector(repository: fixture.repository, forCommit: first) == "stash@{1}")
+
+        // Simulate an external Git process holding the shared ref lock.
+        let lock = fixture.repository.appendingPathComponent(".git/refs/stash.lock")
+        try Data().write(to: lock)
+        await #expect(throws: GitError.self) {
+            try await client.stashDrop(repository: fixture.repository, commit: first)
+        }
+        #expect(try await client.stashes(repository: fixture.repository).map(\.commit) == [second, first])
+        try FileManager.default.removeItem(at: lock)
+
+        try await client.stashDrop(repository: fixture.repository, commit: first)
+        let remaining = try await client.stashes(repository: fixture.repository)
+        #expect(remaining.map(\.commit) == [second])
+        #expect(remaining.first?.message == "second")
+        try await client.stashDrop(repository: fixture.repository, commit: first)
+        #expect(try await client.stashes(repository: fixture.repository).map(\.commit) == [second])
+
+        try fixture.write("hello\nthird\n", to: "README.md")
+        let third = try #require(try await client.stashPush(worktree: fixture.repository, message: "third"))
+        try await client.stashDrop(repository: fixture.repository, commit: third)
+        #expect(try await fixture.git(["rev-parse", "refs/stash"]).trimmedStdout == second)
+        #expect(try await client.stashes(repository: fixture.repository).map(\.commit) == [second])
     }
 
     @Test("staging and unstaging a file moves it between the two lists")
@@ -1310,7 +1356,7 @@ struct GitClientIntegrationTests {
         } catch let error as GitError {
             let failure = try #require(error.failure)
             #expect(failure.exitCode != 0)
-            #expect(failure.commandLine.contains("checkout does-not-exist"))
+            #expect(failure.commandLine.contains("switch --no-guess -- does-not-exist"))
             #expect(!failure.message.isEmpty)
         }
     }
