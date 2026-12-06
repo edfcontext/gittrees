@@ -273,6 +273,12 @@ public final class GitClient: Sendable {
         _ = try await run(["switch", "--no-guess", "--", branch], in: worktree)
     }
 
+    /// Creates and checks out a local branch at this worktree's current HEAD.
+    public func createAndCheckoutBranch(worktree: URL, name: String) async throws {
+        try await validateReferenceName(name, prefix: RefName.localPrefix, in: worktree)
+        _ = try await run(["switch", "--no-track", "--create", name], in: worktree)
+    }
+
     /// Creates a local branch that tracks a remote branch, then checks it out.
     /// Passing a remote-tracking ref directly to `git checkout` would leave HEAD
     /// detached, which is surprising for the app's "Checkout in Main Worktree" action.
@@ -967,6 +973,32 @@ public final class GitClient: Sendable {
                 throw POSIXError(POSIXErrorCode(rawValue: errno) ?? .EIO)
             }
         }
+    }
+
+    func discardChanges(worktree: URL, changes: [FileChange]) async throws {
+        let renames = changes.filter { $0.indexStatus == .renamed || $0.worktreeStatus == .renamed }
+        var paths = changes.map(\.path)
+        if !renames.isEmpty {
+            let current = try await statusSummary(worktree: worktree)
+            for rename in renames {
+                guard let original = rename.originalPath, current.changes.contains(where: {
+                    $0.path.utf8.elementsEqual(rename.path.utf8)
+                        && $0.originalPath?.utf8.elementsEqual(original.utf8) == true
+                        && ($0.indexStatus == .renamed || $0.worktreeStatus == .renamed)
+                }) else { throw GitError.renameSelectionChanged(rename.path) }
+                // A new file at the old name belongs to a separate change. Restoring
+                // the rename must not overwrite it, even if Git ignores that file.
+                let originalURL = worktree.appendingPathComponent(original)
+                var attributes = stat()
+                guard lstat(originalURL.path, &attributes) != 0, errno == ENOENT else {
+                    throw GitError.renameSourceOccupied(original)
+                }
+                if !paths.contains(where: { $0.utf8.elementsEqual(original.utf8) }) {
+                    paths.append(original)
+                }
+            }
+        }
+        try await discardChanges(worktree: worktree, paths: paths)
     }
 
     /// Which of `paths` exist in `HEAD`. Empty before the first commit, when `HEAD` does

@@ -167,15 +167,26 @@ public final class GitHubClient: Sendable {
         ]
         if draft.isDraft { arguments.append("--draft") }
 
-        _ = try await runner.run(GitHubCommand(arguments, workingDirectory: worktree))
-
-        // gh pr create prints the URL as text; re-read as JSON for a structured result.
-        guard let created = try await pullRequest(worktree: worktree) else {
+        let result = try await runner.run(GitHubCommand(arguments, workingDirectory: worktree))
+        // The checkout may have changed, or already have another PR against a different base.
+        guard let url = result.stdoutText.split(whereSeparator: \.isNewline).last
+                .map({ $0.trimmingCharacters(in: .whitespaces) }),
+              let target = URLComponents(string: url),
+              target.scheme == "https" || target.scheme == "http",
+              target.host?.isEmpty == false else {
             throw GitHubError.unexpectedOutput(
-                reason: "the pull request was created but could not be read back"
+                reason: "gh reported success without a pull request URL. Check GitHub for the new pull request before retrying."
             )
         }
-        return created
+        do {
+            return try await pullRequest(url, directory: worktree)
+        } catch is CancellationError {
+            throw CancellationError()
+        } catch {
+            throw GitHubError.unexpectedOutput(
+                reason: "the pull request was created at \(url), but its details could not be loaded.\n\n\(error.localizedDescription)"
+            )
+        }
     }
 
     /// Looks up a specific PR by number or URL, including closed and merged PRs.

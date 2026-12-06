@@ -97,6 +97,8 @@ struct MainView: View {
                     preselectedBranch: preselectedBranchForSheet,
                     movingChanges: movingChanges
                 )
+            case .newBranch(let worktree):
+                NewBranchSheet(worktree: worktree)
             case .worktreeAtCommit(let commit):
                 NewWorktreeSheet(preselectedBranch: nil, preselectedCommit: commit)
             case .referenceAtCommit(let kind, let commit):
@@ -142,6 +144,11 @@ struct MainView: View {
                 if service.repository != nil { activeSheet = .newWorktree(movingChanges: false) }
                 commands.newWorktreeRequested = false
             }
+        }
+        .onChange(of: commands.newBranchWorktree) { _, worktree in
+            guard let worktree else { return }
+            commands.newBranchWorktree = nil
+            if service.canCreateBranch(in: worktree) { activeSheet = .newBranch(worktree) }
         }
         .onChange(of: commands.newWorkspaceRequested) { _, requested in
             if requested {
@@ -401,6 +408,7 @@ struct MainView: View {
 /// so every modal goes through a single presenter rather than one modifier each.
 enum ActiveSheet: Identifiable {
     case newWorktree(movingChanges: Bool)
+    case newBranch(Worktree)
     case worktreeAtCommit(CommitSummary)
     case referenceAtCommit(CreateCommitReferenceSheet.Kind, CommitSummary)
     case stashRecoveryDetails(PresentableError)
@@ -416,6 +424,7 @@ enum ActiveSheet: Identifiable {
     var id: String {
         switch self {
         case .newWorktree(let movingChanges): "new-worktree-\(movingChanges)"
+        case .newBranch(let worktree): "new-branch-\(worktree.id)"
         case .worktreeAtCommit(let commit): "worktree-at-\(commit.hash)"
         case .referenceAtCommit(let kind, let commit): "\(kind.rawValue)-at-\(commit.hash)"
         case .stashRecoveryDetails(let error): "stash-recovery-\(error.id)"

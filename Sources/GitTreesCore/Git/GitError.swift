@@ -72,6 +72,8 @@ public enum GitError: Error, LocalizedError, Sendable {
     case worktreeCheckoutIncomplete(path: String, reason: String, cleanup: String)
     case conflictSelectionChanged(String)
     case unsafeDiscardPath(String)
+    case renameSelectionChanged(String)
+    case renameSourceOccupied(String)
     case unsafeStashDeletion
     case stashTransferUnavailable
     case forcePushDestinationUnavailable
@@ -110,6 +112,10 @@ public enum GitError: Error, LocalizedError, Sendable {
             return "“\(path)” is no longer conflicted. Refresh Changes and review the file."
         case .unsafeDiscardPath(let path):
             return "GitTrees can only discard individual files. Review “\(path)” separately."
+        case .renameSelectionChanged(let path):
+            return "The rename for “\(path)” has changed. Refresh Changes and review it before discarding."
+        case .renameSourceOccupied(let path):
+            return "GitTrees could not safely restore the rename at “\(path)”. Move any replacement file out of the way or undo the rename in Git."
         case .unsafeStashDeletion:
             return "GitTrees could not safely remove this stash. Refresh the stash list and review it in Git."
         case .stashTransferUnavailable:

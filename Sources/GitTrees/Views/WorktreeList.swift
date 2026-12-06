@@ -134,6 +134,8 @@ struct WorktreeContextMenu: View {
     let onRequestLock: (Worktree) -> Void
 
     var body: some View {
+        Button("New Branch…") { commands.newBranchWorktree = worktree }
+            .disabled(!service.canCreateBranch(in: worktree))
         Button("New Worktree…") { commands.newWorktree() }
         Divider()
 

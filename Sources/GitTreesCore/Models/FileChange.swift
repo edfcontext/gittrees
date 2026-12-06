@@ -92,6 +92,11 @@ public struct FileChange: Identifiable, Hashable, Sendable {
 
     public var isConflicted: Bool { kind == .unmerged }
 
+    func pathsForIndexAction(status: Status) -> [String] {
+        if status == .renamed, let originalPath { return [path, originalPath] }
+        return [path]
+    }
+
     /// The last path component, for dense list rendering.
     public var fileName: String {
         String(path.split(separator: "/").last ?? Substring(path))

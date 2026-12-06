@@ -44,7 +44,7 @@ struct GitHubClientTests {
             if command.arguments.contains("view") {
                 return .init(stdout: Self.prJSON, stderr: "", exitCode: 0)
             }
-            return .init(stdout: "https://github.com/o/r/pull/1\n", stderr: "", exitCode: 0)
+            return .init(stdout: "https://github.com/cli/cli/pull/9000\n", stderr: "", exitCode: 0)
         }
         let client = GitHubClient(runner: runner)
 
@@ -55,7 +55,7 @@ struct GitHubClientTests {
             head: "feature/zpl",
             isDraft: true
         )
-        _ = try await client.createPullRequest(worktree: Self.worktree, draft: draft)
+        let created = try await client.createPullRequest(worktree: Self.worktree, draft: draft)
 
         let create = try #require(runner.commands.first { $0.arguments.contains("create") })
         #expect(create.arguments == [
@@ -68,6 +68,8 @@ struct GitHubClientTests {
         ])
         // The command runs in the worktree, so gh sees that branch as HEAD.
         #expect(create.workingDirectory == Self.worktree)
+        #expect(created.number == 9000)
+        #expect(runner.commands.last?.arguments.suffix(2) == ["--", "https://github.com/cli/cli/pull/9000"])
     }
 
     @Test("a non-draft pull request omits the --draft flag")
@@ -76,7 +78,7 @@ struct GitHubClientTests {
         runner.responder = { command in
             command.arguments.contains("view")
                 ? .init(stdout: Self.prJSON, stderr: "", exitCode: 0)
-                : .init(stdout: "", stderr: "", exitCode: 0)
+                : .init(stdout: "https://github.com/cli/cli/pull/9000\n", stderr: "", exitCode: 0)
         }
         let client = GitHubClient(runner: runner)
 
@@ -86,6 +88,28 @@ struct GitHubClientTests {
         )
         let create = try #require(runner.commands.first { $0.arguments.contains("create") })
         #expect(!create.arguments.contains("--draft"))
+    }
+
+    @Test("PR creation retains the created URL when loading details fails")
+    func failedReadBackIncludesCreatedURL() async throws {
+        let runner = MockGitHubRunner()
+        let url = "https://github.example.com/team/project/pull/42"
+        runner.responder = { command in
+            command.arguments.contains("view")
+                ? .init(stdout: "invalid JSON", stderr: "", exitCode: 0)
+                : .init(stdout: url + "\n", stderr: "", exitCode: 0)
+        }
+        let client = GitHubClient(runner: runner)
+        do {
+            _ = try await client.createPullRequest(
+                worktree: Self.worktree,
+                draft: PullRequestDraft(title: "Title", body: "", base: "main", head: "topic")
+            )
+            Issue.record("Expected the details lookup to fail")
+        } catch {
+            #expect(error.localizedDescription.contains(url))
+        }
+        #expect(runner.commands.last?.arguments.last == url)
     }
 
     @Test("pr view decodes gh's JSON into a PullRequest")

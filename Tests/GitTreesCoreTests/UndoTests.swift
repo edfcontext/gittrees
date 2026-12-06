@@ -16,6 +16,63 @@ import Testing
 )
 struct UndoTests {
 
+    @Test("a late repository load cannot replace the newly opened repository's worktrees")
+    func lateRepositoryLoadIsIgnored() async throws {
+        let alpha = try await MergeTests.Fixture()
+        defer { alpha.cleanUp() }
+        let beta = try await MergeTests.Fixture()
+        defer { beta.cleanUp() }
+        try await alpha.git(["branch", "-m", "alpha"], in: alpha.work)
+        try await beta.git(["branch", "-m", "beta"], in: beta.work)
+        let root = alpha.root.resolvingSymlinksInPath()
+        let wrapper = root.appendingPathComponent("delayed-git")
+        let script = """
+        #!/bin/sh
+        root="${0%/*}"
+        if [ "$PWD" = "$root/work" ]; then
+            case " $* " in
+                *" worktree list "*)
+                    if [ -e "$root/discovered" ]; then
+                        /usr/bin/touch "$root/waiting"
+                        attempts=0
+                        while [ ! -e "$root/release" ] && [ "$attempts" -lt 200 ]; do
+                            /bin/sleep 0.05
+                            attempts=$((attempts + 1))
+                        done
+                    else
+                        /usr/bin/touch "$root/discovered"
+                    fi
+                    ;;
+            esac
+        fi
+        exec /usr/bin/git "$@"
+        """
+        try script.write(to: wrapper, atomically: true, encoding: .utf8)
+        try FileManager.default.setAttributes([.posixPermissions: 0o700], ofItemAtPath: wrapper.path)
+        let defaultsName = "com.gittrees.tests.\(UUID())"
+        let defaults = try #require(UserDefaults(suiteName: defaultsName))
+        defer { defaults.removePersistentDomain(forName: defaultsName) }
+        let preferences = PreferencesService(defaults: defaults)
+        preferences.gitExecutablePath = wrapper.path
+        let service = RepositoryService(preferences: preferences)
+        let olderOpen = Task { await service.open(directory: alpha.work) }
+        let release = root.appendingPathComponent("release")
+        defer {
+            try? Data().write(to: release)
+            olderOpen.cancel()
+        }
+
+        try await alpha.waitUntil { FileManager.default.fileExists(atPath: root.appendingPathComponent("waiting").path) }
+        service.closeRepository()
+        await service.open(directory: beta.work)
+        try Data().write(to: release)
+        await olderOpen.value
+        #expect(service.repository?.mainWorktreePath.resolvingSymlinksInPath().path == beta.work.resolvingSymlinksInPath().path)
+        #expect(service.worktrees.map(\.branchName) == ["beta"])
+        #expect(service.selectedWorktree?.branchName == "beta")
+        #expect(!service.isRefreshing)
+    }
+
     // MARK: - Rebase
 
     @Test("a conflicted rebase can be resolved and continued, not only aborted")
@@ -50,6 +107,73 @@ struct UndoTests {
     }
 
     // MARK: - Discard
+
+    @Test("continue or skip refreshes the next conflict", arguments: [false, true])
+    func nextRebaseConflict(skip: Bool) async throws {
+        let fixture = try await MergeTests.Fixture()
+        defer { fixture.cleanUp() }
+        let work = fixture.work
+        try fixture.write("base\n", to: "second.txt")
+        try await fixture.git(["add", "second.txt"], in: work)
+        try await fixture.git(["commit", "-qm", "second base file"], in: work)
+        try await fixture.git(["switch", "-qc", "feature"], in: work)
+        try fixture.write("feature first\n", to: "file.txt")
+        try await fixture.git(["commit", "-qam", "first edit"], in: work)
+        try fixture.write("feature second\n", to: "second.txt")
+        try await fixture.git(["commit", "-qam", "second edit"], in: work)
+        try await fixture.git(["switch", "-q", "main"], in: work)
+        try fixture.write("main first\n", to: "file.txt")
+        try fixture.write("main second\n", to: "second.txt")
+        try await fixture.git(["commit", "-qam", "edit both on main"], in: work)
+        try await fixture.git(["switch", "-q", "feature"], in: work)
+        try await fixture.fullRefresh()
+        await fixture.service.rebase(onto: try #require(fixture.branch(named: "main")))
+        try await fixture.waitUntil { fixture.service.status.conflicts.map(\.path) == ["file.txt"] }
+
+        if skip {
+            await fixture.service.skipRebaseCommit()
+        } else {
+            await fixture.service.resolveConflicts(fixture.service.status.conflicts, keeping: .mine)
+            try await fixture.waitUntil { fixture.service.canContinueRebase }
+            await fixture.service.continueRebase()
+        }
+        #expect(fixture.service.status.conflicts.map(\.path) == ["second.txt"])
+        #expect(!fixture.service.canContinueRebase)
+    }
+
+    @Test("discard restores both paths of a staged rename")
+    func discardStagedRename() async throws {
+        let fixture = try await MergeTests.Fixture()
+        defer { fixture.cleanUp() }
+        let client = GitClient()
+        try await fixture.git(["mv", "file.txt", "renamed.txt"], in: fixture.work)
+        let rename = try #require(try await client.statusSummary(worktree: fixture.work).stagedChanges.first)
+        #expect(rename.indexStatus == .renamed)
+        await fixture.service.discardChanges([rename])
+        #expect(try await client.statusSummary(worktree: fixture.work).isClean)
+        #expect(try fixture.fileContents() == "line1\nline2\nline3\n")
+        #expect(!FileManager.default.fileExists(atPath: fixture.work.appendingPathComponent("renamed.txt").path))
+    }
+
+    @Test("rename actions preserve a separate file recreated at the source path")
+    func preserveRecreatedRenameSource() async throws {
+        let fixture = try await MergeTests.Fixture()
+        defer { fixture.cleanUp() }
+        let client = GitClient()
+        try await fixture.git(["mv", "file.txt", "renamed.txt"], in: fixture.work)
+        try fixture.write("separate file\n", to: "file.txt")
+        try fixture.write("line1\nline2\nline3\nnew line\n", to: "renamed.txt")
+        let initial = try await client.statusSummary(worktree: fixture.work)
+        let rename = try #require(initial.unstagedChanges.first { $0.path == "renamed.txt" })
+        await fixture.service.discardChanges([rename])
+        #expect(fixture.service.lastError?.title == "Could Not Discard Changes")
+        #expect(try await client.statusSummary(worktree: fixture.work) == initial)
+        await fixture.service.stage([rename])
+        let status = try await client.statusSummary(worktree: fixture.work)
+        #expect(status.stagedChanges.map(\.path) == ["renamed.txt"])
+        #expect(status.unstagedChanges.map(\.path) == ["file.txt"])
+        #expect(try fixture.fileContents() == "separate file\n")
+    }
 
     @Test("selected file operations interpret brackets literally")
     func literalFileSelection() async throws {

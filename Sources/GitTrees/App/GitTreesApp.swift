@@ -253,6 +253,7 @@ final class AppCommands {
     var dashboardRefresh = 0
     var openRepositoryRequested = false
     var newWorktreeRequested = false
+    var newBranchWorktree: Worktree?
     var newWorkspaceRequested = false
     var openInEditorRequested = false
     var addRemoteRequested = false
@@ -307,6 +308,10 @@ private struct GitTreesCommands: Commands {
     private var commands: AppCommands? { focusedCommands ?? session.keyCommands }
 
     private var hasNoWorktree: Bool { service?.selectedWorktree?.isWorkingCopyAvailable != true }
+    private var canCreateBranch: Bool {
+        guard let service, let worktree = service.selectedWorktree else { return false }
+        return service.canCreateBranch(in: worktree)
+    }
 
     var body: some Commands {
         CommandGroup(replacing: .help) {
@@ -403,6 +408,11 @@ private struct GitTreesCommands: Commands {
             Button("Commit…") { commands?.focusCommitMessage() }
                 .keyboardShortcut("k", modifiers: .command)
                 .disabled(hasNoWorktree)
+
+            Button("New Branch…") {
+                commands?.newBranchWorktree = service?.selectedWorktree
+            }
+            .disabled(!canCreateBranch)
 
             Button("Move Changes to New Worktree…") { commands?.branchChanges() }
                 .keyboardShortcut("m", modifiers: [.command, .shift])

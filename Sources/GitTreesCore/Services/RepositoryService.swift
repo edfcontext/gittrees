@@ -199,6 +199,8 @@ public final class RepositoryService {
     /// the first `await`, so two operations can never both pass it.
     private var busyWorktreePaths: Set<String> = []
     private var refreshTask: Task<Void, Never>?
+    private var repositorySession = UUID()
+    private var reloadRequest = UUID()
     private var windowActivationTask: Task<Void, Never>?
     private var autoFetchTask: Task<Void, Never>?
     /// When the last opportunistic fetch ran, so activation does not fetch on every focus.
@@ -315,6 +317,11 @@ public final class RepositoryService {
         busyWorktreePaths.contains(worktree.id)
     }
 
+    public func canCreateBranch(in worktree: Worktree) -> Bool {
+        repository != nil && activeOperation == nil && !isBusy(worktree)
+            && worktrees.contains { $0.id == worktree.id && $0.isWorkingCopyAvailable }
+    }
+
     /// True when Git would refuse to check this branch out here because another
     /// worktree already has it.
     public func isCheckedOutElsewhere(_ branch: Branch, from worktree: Worktree?) -> Bool {
@@ -326,12 +333,15 @@ public final class RepositoryService {
 
     /// Opens any directory inside a repository, resolving it to the repository itself.
     public func open(directory: URL) async {
+        invalidateRepositoryReads()
+        let session = repositorySession
         isLoadingRepository = true
-        defer { isLoadingRepository = false }
+        defer { if repositorySession == session { isLoadingRepository = false } }
         rebuildClientIfNeeded()
 
         do {
             let discovered = try await client.discoverRepository(at: directory)
+            guard repositorySession == session, !Task.isCancelled else { return }
             repository = discovered
             preferences.noteOpened(discovered)
             selectedWorktreePath = nil
@@ -344,11 +354,13 @@ public final class RepositoryService {
             // one's timestamp suppress the first auto-fetch here.
             lastAutoFetch = nil
             await reload()
+            guard repositorySession == session, !Task.isCancelled else { return }
             // Prefer the worktree the user actually pointed at, then the main one.
             let requested = directory.standardizedFileURL.path
             selectedWorktreePath = worktrees.first { requested.hasPrefix($0.id) }?.id
                 ?? worktrees.first { !$0.isBare }?.id
         } catch {
+            guard repositorySession == session, !Task.isCancelled else { return }
             repository = nil
             worktrees = []
             branches = []
@@ -405,6 +417,8 @@ public final class RepositoryService {
     }
 
     public func closeRepository() {
+        invalidateRepositoryReads()
+        isLoadingRepository = false
         if let repository {
             preferences.forgetOpen(repository.mainWorktreePath.path)
         }
@@ -431,6 +445,18 @@ public final class RepositoryService {
     }
 
     // MARK: - Refresh
+
+    private func invalidateRepositoryReads() {
+        repositorySession = UUID()
+        reloadRequest = UUID()
+        isRefreshing = false
+        refreshTask?.cancel()
+        windowActivationTask?.cancel()
+        autoFetchTask?.cancel()
+        dirtyScanTask?.cancel()
+        statusTask?.cancel()
+        gitHubTask?.cancel()
+    }
 
     /// Reloads worktrees and branches, then the selected worktree's status.
     public func refresh() {
@@ -507,19 +533,28 @@ public final class RepositoryService {
     private func reload(presentError: Bool = true) async -> Bool {
         rebuildClientIfNeeded()
         guard let repository else { return false }
+        let session = repositorySession
+        let request = UUID()
+        reloadRequest = request
+        var isCurrent: Bool {
+            repositorySession == session && reloadRequest == request && self.repository?.id == repository.id
+        }
         isRefreshing = true
-        defer { isRefreshing = false }
+        defer { if isCurrent { isRefreshing = false } }
 
         do {
             // These reads are independent; run them concurrently.
             async let worktreeList = client.worktrees(repository: repository.commandDirectory)
             async let branchList = client.branches(repository: repository.commandDirectory)
             async let remoteList = client.remotes(repository: repository.commandDirectory)
+            async let stashList = try? client.stashes(repository: repository.commandDirectory)
             async let remoteDefault = try? client.defaultBranch(
                 repository: repository.commandDirectory, preferredRemote: preferences.preferredRemote(for: repository)
             )
             let (loadedWorktrees, loadedBranches, loadedRemotes, loadedDefault) =
                 try await (worktreeList, branchList, remoteList, remoteDefault)
+            let loadedStashes = await stashList
+            guard isCurrent, !Task.isCancelled else { return false }
 
             worktrees = loadedWorktrees
             branches = loadedBranches
@@ -527,7 +562,7 @@ public final class RepositoryService {
             graphRevision &+= 1
             remotes = loadedRemotes
             // Best-effort: a stash-list failure must not fail the whole reload.
-            if let loadedStashes = try? await client.stashes(repository: repository.commandDirectory) {
+            if let loadedStashes {
                 stashes = loadedStashes
                 let retainedCommits = Set(loadedStashes.map(\.commit))
                 stashRecoveryNotices = stashRecoveryNotices.filter { retainedCommits.contains($0.value.stashCommit) }
@@ -544,12 +579,13 @@ public final class RepositoryService {
             }
             scanWorktreeActivity()
             await refreshIdentity()
+            guard isCurrent, !Task.isCancelled else { return false }
             refreshGitHub()
             return true
         } catch is CancellationError {
             return false
         } catch {
-            if Task.isCancelled { return false }
+            guard isCurrent, !Task.isCancelled else { return false }
             if presentError {
                 lastError = PresentableError(title: "Could Not Read Repository", error: error)
             }
@@ -901,9 +937,11 @@ public final class RepositoryService {
             return
         }
         let selectedPath = selectedWorktreePath
+        let session = repositorySession
         let directory = selectedWorktree.map(\.path) ?? repository.commandDirectory
         let loadedIdentity = (try? await client.identity(directory: directory)) ?? .unknown
-        guard self.repository?.id == repository.id, selectedWorktreePath == selectedPath else { return }
+        guard repositorySession == session, self.repository?.id == repository.id,
+              selectedWorktreePath == selectedPath, !Task.isCancelled else { return }
         identity = selectedWorktree == nil || selectedWorktree?.isWorkingCopyAvailable == true
             ? loadedIdentity : .unknown
     }
@@ -1276,6 +1314,47 @@ public final class RepositoryService {
         } ?? false
     }
 
+    /// Creates a branch from the given worktree's HEAD and selects the same checkout.
+    @discardableResult
+    public func createBranch(name: String, in worktree: Worktree) async -> Bool {
+        guard let repository, canCreateBranch(in: worktree), claim(worktree) else { return false }
+        defer { release(worktree) }
+
+        return await withOperation(label: "Creating branch…", worktree: worktree) { [client] in
+            do {
+                try await client.createAndCheckoutBranch(worktree: worktree.path, name: name)
+                return nil as PresentableError?
+            } catch is CancellationError {
+                throw CancellationError()
+            } catch {
+                return PresentableError(title: "Could Not Create Branch", error: error)
+            }
+        } onFailure: { error in
+            PresentableError(title: "Could Not Create Branch", error: error)
+        } thenReturning: { error in
+            guard self.repository?.id == repository.id else { return false }
+            let reloaded = await reload(presentError: error == nil)
+            guard self.repository?.id == repository.id else { return false }
+            if let error {
+                // A post-checkout hook can report failure after Git switches HEAD.
+                guard reloaded, worktree.branchName != name,
+                      worktrees.first(where: { $0.id == worktree.id })?.branchName == name else {
+                    lastError = error
+                    return false
+                }
+                lastError = PresentableError(
+                    title: "Branch Created with a Git Error",
+                    message: "This worktree is now on \(name). Git reported an error after the switch.",
+                    detail: error.diagnosticText,
+                    recoverySteps: error.recoverySteps
+                )
+            }
+            selectedWorktreePath = worktree.id
+            refreshSelectedWorktree()
+            return true
+        } ?? false
+    }
+
     /// Creates a local tag at a historical commit and refreshes its history badge.
     @discardableResult
     public func createTag(name: String, at commit: CommitSummary, message: String = "") async -> Bool {
@@ -1335,7 +1414,7 @@ public final class RepositoryService {
     public func stage(_ changes: [FileChange]) async {
         guard let worktree = selectedWorktree, !changes.isEmpty else { return }
         // A rename's old path must be staged too, or the deletion is left behind.
-        let paths = changes.flatMap { [$0.path] + ($0.originalPath.map { [$0] } ?? []) }
+        let paths = changes.flatMap { $0.pathsForIndexAction(status: $0.worktreeStatus) }
         _ = await withOperation(label: "Staging…", worktree: worktree) { [client] in
             try await client.stage(worktree: worktree.path, paths: paths)
         } onFailure: { error in
@@ -1347,7 +1426,7 @@ public final class RepositoryService {
 
     public func unstage(_ changes: [FileChange]) async {
         guard let worktree = selectedWorktree, !changes.isEmpty else { return }
-        let paths = changes.flatMap { [$0.path] + ($0.originalPath.map { [$0] } ?? []) }
+        let paths = changes.flatMap { $0.pathsForIndexAction(status: $0.indexStatus) }
         _ = await withOperation(label: "Unstaging…", worktree: worktree) { [client] in
             try await client.unstage(worktree: worktree.path, paths: paths)
         } onFailure: { error in
@@ -1509,9 +1588,11 @@ public final class RepositoryService {
         label: String,
         _ body: @escaping @Sendable (Worktree) async throws -> String
     ) async {
-        guard let worktree = selectedWorktree else { return }
-        let output = await withOperation(label: label, worktree: worktree) {
-            let operation = try await self.client.inProgressOperation(worktree: worktree.path)
+        guard let worktree = selectedWorktree, claim(worktree) else { return }
+        defer { release(worktree) }
+        let session = repositorySession
+        let output = await withOperation(label: label, worktree: worktree) { [client] in
+            let operation = try await client.inProgressOperation(worktree: worktree.path)
             guard operation == .rebase else {
                 throw GitError.unexpectedOutput(
                     reason: "there is no rebase in progress",
@@ -1520,12 +1601,15 @@ public final class RepositoryService {
             }
             return try await body(worktree)
         } onFailure: { error in
-            PresentableError(title: "Could Not Continue the Rebase", error: error)
-        } thenReturning: { [weak self] (output: String) -> String in
-            await self?.reload()
-            self?.refreshSelectedWorktree()
-            return output
-        }
+            PresentableError(title: argument == "--skip" ? "Could Not Skip the Rebase Commit" : "Could Not Continue the Rebase",
+                             error: error)
+        } thenReturning: { $0 }
+        guard repositorySession == session else { return }
+        await reload(presentError: output != nil)
+        guard repositorySession == session else { return }
+        refreshSelectedWorktree()
+        await statusTask?.value
+        guard repositorySession == session else { return }
         if let output {
             lastOperationOutput = output.trimmingCharacters(in: .whitespacesAndNewlines)
         }
@@ -1536,11 +1620,9 @@ public final class RepositoryService {
     /// Destructive and not recoverable through Git — a file that was never committed is
     /// simply gone — so callers confirm first.
     public func discardChanges(_ changes: [FileChange]) async {
-        guard let worktree = selectedWorktree else { return }
-        let paths = changes.map(\.path)
-        guard !paths.isEmpty else { return }
+        guard let worktree = selectedWorktree, !changes.isEmpty else { return }
         _ = await withOperation(label: "Discarding changes…", worktree: worktree) { [client] in
-            try await client.discardChanges(worktree: worktree.path, paths: paths)
+            try await client.discardChanges(worktree: worktree.path, changes: changes)
         } onFailure: { error in
             PresentableError(title: "Could Not Discard Changes", error: error)
         } thenReturning: { [weak self] in

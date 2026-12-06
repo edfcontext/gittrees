@@ -3,7 +3,7 @@ import Testing
 @testable import GitTreesCore
 
 @MainActor
-@Suite("Branches and tags from history commits")
+@Suite("Branch and tag creation")
 struct CommitReferenceTests {
     @MainActor
     struct Fixture {
@@ -190,5 +190,60 @@ struct CommitReferenceTests {
         #expect(await fixture.service.createTag(name: "valid-tag", at: fixture.commit))
         #expect(await fixture.service.createTag(name: "valid-tag", at: fixture.commit) == false)
         #expect(fixture.service.lastError?.title == "Could Not Create Tag")
+    }
+
+    @Test("creates and switches a branch in the same main or linked checkout",
+          arguments: [false, true])
+    func createBranchInWorktree(linked: Bool) async throws {
+        let fixture = try await Fixture()
+        defer { fixture.cleanUp() }
+        let path = linked ? fixture.git.worktreeRoot("linked") : fixture.git.repository
+        if linked {
+            try await fixture.git.git(["worktree", "add", "--detach", path.path, fixture.commit.hash])
+            await fixture.service.open(directory: fixture.git.repository)
+        }
+        let worktree = try #require(fixture.service.worktrees.first { $0.id == path.path })
+        let paths = fixture.service.worktrees.map(\.id)
+        try fixture.git.write("staged\n", to: "src/a.txt", in: path)
+        try await fixture.git.git(["add", "src/a.txt"], in: path)
+        try fixture.git.write("unstaged\n", to: "README.md", in: path)
+        try fixture.git.write("untracked\n", to: "notes.txt", in: path)
+        let changes = try await fixture.git.git(["status", "--porcelain=v2", "-z"], in: path)
+
+        #expect(await fixture.service.createBranch(name: "bad..name", in: worktree) == false)
+        #expect(await fixture.service.createBranch(name: "main", in: worktree) == false)
+        #expect(fixture.service.worktrees.first { $0.id == worktree.id } == worktree)
+        fixture.service.lastError = nil
+
+        #expect(await fixture.service.createBranch(name: "feature/in-place", in: worktree))
+        #expect(fixture.service.selectedWorktreePath == worktree.id)
+        #expect(fixture.service.selectedWorktree?.branchName == "feature/in-place")
+        #expect(fixture.service.selectedWorktree?.head == worktree.head)
+        let branch = try #require(fixture.service.localBranches.first { $0.name == "feature/in-place" })
+        #expect(branch.objectName == worktree.head)
+        #expect(branch.worktreePath?.path == path.path)
+        #expect(!branch.hasUpstream)
+        #expect(fixture.service.worktrees.map(\.id) == paths)
+        #expect(try await fixture.git.git(["status", "--porcelain=v2", "-z"], in: path).stdout == changes.stdout)
+        if linked {
+            #expect(fixture.service.mainWorktree?.branchName == "main")
+        }
+        #expect(fixture.service.lastError == nil)
+    }
+
+    @Test("a failed checkout hook reports the error and refreshes the branch that Git checked out")
+    func createBranchWithFailedHook() async throws {
+        let fixture = try await Fixture()
+        defer { fixture.cleanUp() }
+        let worktree = try #require(fixture.service.mainWorktree)
+        let hook = fixture.git.repository.appendingPathComponent(".git/hooks/post-checkout")
+        try await fixture.git.git(["config", "core.hooksPath", hook.deletingLastPathComponent().path])
+        try "#!/bin/sh\nexit 1\n".write(to: hook, atomically: true, encoding: .utf8)
+        try FileManager.default.setAttributes([.posixPermissions: 0o755], ofItemAtPath: hook.path)
+
+        #expect(await fixture.service.createBranch(name: "created-with-hook-error", in: worktree))
+        #expect(fixture.service.selectedWorktree?.branchName == "created-with-hook-error")
+        #expect(fixture.service.lastError?.title == "Branch Created with a Git Error")
+        #expect(fixture.service.lastError?.diagnosticText.contains("exit code: 1") == true)
     }
 }
