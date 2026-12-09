@@ -340,7 +340,7 @@ public final class RepositoryService {
         rebuildClientIfNeeded()
 
         do {
-            let discovered = try await client.discoverRepository(at: directory)
+            let (discovered, openedRoot) = try await client.discoverRepositoryAndWorktree(at: directory)
             guard repositorySession == session, !Task.isCancelled else { return }
             repository = discovered
             preferences.noteOpened(discovered)
@@ -355,10 +355,7 @@ public final class RepositoryService {
             lastAutoFetch = nil
             await reload()
             guard repositorySession == session, !Task.isCancelled else { return }
-            // Prefer the worktree the user actually pointed at, then the main one.
-            let requested = directory.standardizedFileURL.path
-            selectedWorktreePath = worktrees.first { requested.hasPrefix($0.id) }?.id
-                ?? worktrees.first { !$0.isBare }?.id
+            selectedWorktreePath = worktree(at: openedRoot)?.id
         } catch {
             guard repositorySession == session, !Task.isCancelled else { return }
             repository = nil
@@ -805,18 +802,42 @@ public final class RepositoryService {
     }
 
     /// Opens a pull request with `gh pr create`, then records it so the UI can link to it.
-    public func createPullRequest(_ draft: PullRequestDraft) async -> PullRequest? {
-        guard let worktree = selectedWorktree else { return nil }
-        let created = await withOperation(label: "Creating pull request…", worktree: worktree) { [gitHubClient] in
+    public func createPullRequest(_ draft: PullRequestDraft) async -> PullRequestCreation? {
+        guard let worktree = selectedWorktree, activeOperation == nil else { return nil }
+        let session = repositorySession
+        return await withOperation(label: "Creating pull request…", worktree: worktree) { [gitHubClient] in
             try await gitHubClient.createPullRequest(worktree: worktree.path, draft: draft)
         } onFailure: { error in
             PresentableError(title: "Could Not Create Pull Request", error: error)
-        } thenReturning: { [weak self] (pr: PullRequest) -> PullRequest in
-            self?.pullRequest = pr
-            self?.lastOperationOutput = "Created pull request #\(pr.number)\n\(pr.url)"
-            return pr
+        } thenReturning: { creation in
+            guard repositorySession == session else { return creation }
+            switch creation {
+            case .created(let pr):
+                recordCreatedPullRequest(pr, worktreeID: worktree.id)
+            case .detailsUnavailable(let url, _):
+                lastOperationOutput = url.map { "Created pull request\n\($0.absoluteString)" }
+                    ?? "Created pull request. The GitHub CLI did not return its URL."
+            }
+            return creation
         }
-        return created
+    }
+
+    /// Retries the lookup for an already-created pull request.
+    public func retryCreatedPullRequest(_ url: URL, worktreeID: Worktree.ID) async -> PullRequest? {
+        let session = repositorySession
+        guard let request = await loadPullRequest(url.absoluteString) else { return nil }
+        if repositorySession == session, selectedWorktreePath == worktreeID {
+            recordCreatedPullRequest(request, worktreeID: worktreeID)
+        }
+        return request
+    }
+
+    private func recordCreatedPullRequest(_ request: PullRequest, worktreeID: Worktree.ID) {
+        if selectedWorktreePath == worktreeID, pullRequestHeadBranch == request.headRefName {
+            gitHubTask?.cancel()
+            pullRequest = request
+        }
+        lastOperationOutput = "Created pull request #\(request.number)\n\(request.url)"
     }
 
     private var pullRequestDirectory: URL? {
@@ -1032,7 +1053,7 @@ public final class RepositoryService {
         return created ?? nil
     }
 
-    /// Finds the worktree created for `path` in the refreshed list.
+    /// Finds the worktree with the given root in the refreshed list.
     ///
     /// `git worktree list` reports the path as it resolves on disk, which can differ from
     /// the one the request carried once a parent directory is a symlink (`/var` ->
@@ -1868,6 +1889,33 @@ public final class RepositoryService {
     }
 
     // MARK: - Remotes
+
+    public func canChangeUpstream(in worktree: Worktree) -> Bool {
+        guard repository != nil, activeOperation == nil, !isBusy(worktree),
+              let ref = worktree.branchRef, branch(for: worktree)?.kind == .local else { return false }
+        return worktrees.contains { $0.id == worktree.id && $0.branchRef == ref && $0.isWorkingCopyAvailable }
+    }
+
+    /// Changes the named worktree branch's tracking configuration without switching checkouts.
+    public func changeUpstream(in worktree: Worktree, to upstream: Branch) async -> Bool {
+        guard canChangeUpstream(in: worktree), let branchName = worktree.branchName,
+              upstream.kind == .remote,
+              branches.contains(where: { $0.refName == upstream.refName && $0.kind == .remote }),
+              claim(worktree) else { return false }
+        defer { release(worktree) }
+
+        let session = repositorySession
+        return await withOperation(label: "Changing upstream…", worktree: worktree) { [client] in
+            try await client.setUpstream(worktree: worktree.path, branch: branchName, to: upstream.refName)
+        } onFailure: { error in
+            PresentableError(title: "Could Not Change Upstream", error: error)
+        } thenReturning: {
+            guard repositorySession == session else { return true }
+            await reload()
+            if repositorySession == session { refreshSelectedWorktree() }
+            return true
+        } ?? false
+    }
 
     /// Fetches the chosen remote, or every remote when none is chosen.
     public func fetch(prune: Bool = false) async {

@@ -66,6 +66,12 @@ public struct PullRequestDraft: Sendable, Equatable {
     }
 }
 
+/// A successful creation, with or without the details returned by the follow-up lookup.
+public enum PullRequestCreation: Sendable {
+    case created(PullRequest)
+    case detailsUnavailable(url: URL?, reason: String)
+}
+
 /// A pull request, as reported by `gh pr view --json`.
 ///
 /// The field names match gh's JSON exactly so the same type decodes its output directly.

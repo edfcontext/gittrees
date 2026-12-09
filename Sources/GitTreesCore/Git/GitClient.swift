@@ -22,16 +22,25 @@ public final class GitClient: Sendable {
     /// the identity is the shared git directory, and the main worktree is always the
     /// first record `git worktree list` reports.
     public func discoverRepository(at directory: URL) async throws -> Repository {
-        let inside = try? await run(["rev-parse", "--is-inside-work-tree"], in: directory)
-        let isBareRepo: Bool
-        if inside?.trimmedStdout == "true" {
-            isBareRepo = false
-        } else {
+        try await discoverRepositoryAndWorktree(at: directory).repository
+    }
+
+    /// Also returns the root of the checkout or bare repository containing `directory`.
+    func discoverRepositoryAndWorktree(at directory: URL) async throws -> (repository: Repository, openedRoot: URL) {
+        let topLevel = try? await run(["rev-parse", "--is-inside-work-tree", "--show-toplevel"], in: directory)
+        let insideMarker = "true\n".utf8
+        let worktreeRoot = topLevel.flatMap { result -> URL? in
+            guard result.stdout.starts(with: insideMarker) else { return nil }
+            // Remove Git's terminating LF. The path may itself end in whitespace.
+            let path = String(decoding: result.stdout.dropFirst(insideMarker.count).dropLast(), as: UTF8.self)
+            guard !path.isEmpty else { return nil }
+            return URL(fileURLWithPath: path, isDirectory: true)
+        }
+        if worktreeRoot == nil {
             let bare = try? await run(["rev-parse", "--is-bare-repository"], in: directory)
             guard bare?.trimmedStdout == "true" else {
                 throw GitError.notARepository(path: directory.path)
             }
-            isBareRepo = true
         }
 
         let commonDir = try await run(
@@ -46,11 +55,12 @@ public final class GitClient: Sendable {
         let main = entries.first
         let mainPath = main?.path ?? URL(fileURLWithPath: commonDir).deletingLastPathComponent()
 
-        return Repository(
+        let repository = Repository(
             mainWorktreePath: mainPath,
             commonGitDir: URL(fileURLWithPath: commonDir),
-            isBare: isBareRepo || (main?.isBare ?? false)
+            isBare: worktreeRoot == nil || (main?.isBare ?? false)
         )
+        return (repository, worktreeRoot ?? mainPath)
     }
 
     /// Runs `git init` in an existing directory.
@@ -1130,6 +1140,11 @@ public final class GitClient: Sendable {
     /// later bare pulls and pushes track it.
     public func setUpstream(worktree: URL, to ref: String) async throws {
         _ = try await run(["branch", "--set-upstream-to=\(ref)"], in: worktree)
+    }
+
+    /// Names the local branch explicitly so a checkout change cannot redirect the update.
+    func setUpstream(worktree: URL, branch: String, to ref: String) async throws {
+        _ = try await run(["branch", "--set-upstream-to=\(ref)", "--", branch], in: worktree)
     }
 
     /// Pushes the current branch.

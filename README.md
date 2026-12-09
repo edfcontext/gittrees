@@ -41,7 +41,7 @@ Intelligence. To exercise live on-device suggestions on three synthetic diffs, r
 
 ## Help, acknowledgements and security scanning
 
-Version **1.5 (build 10)** includes **Help → GitTrees Help**, **Help → Acknowledgements**,
+Version **1.6 (build 11)** includes **Help → GitTrees Help**, **Help → Acknowledgements**,
 and the selectable branch history graph.
 GitTrees bundles no third-party code, models or Swift package dependencies; the
 acknowledgements identify optional external tools used from the local environment.

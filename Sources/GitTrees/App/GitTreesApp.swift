@@ -254,6 +254,7 @@ final class AppCommands {
     var openRepositoryRequested = false
     var newWorktreeRequested = false
     var newBranchWorktree: Worktree?
+    var changeUpstreamWorktree: Worktree?
     var newWorkspaceRequested = false
     var openInEditorRequested = false
     var addRemoteRequested = false

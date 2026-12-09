@@ -13,6 +13,7 @@ struct CreatePullRequestSheet: View {
     @State private var isDraft = false
     @State private var reference = ""
     @State private var viewedRequest: PullRequest?
+    @State private var creationRecovery: (url: URL?, reason: String, worktreeID: Worktree.ID)?
     @State private var progress: String?
     @State private var feedback: String?
     @State private var approvalSubmitted = false
@@ -33,7 +34,8 @@ struct CreatePullRequestSheet: View {
     }
 
     private var displayedRequest: PullRequest? {
-        viewedRequest ?? service.pullRequest.flatMap { $0.isOpen ? $0 : nil }
+        guard creationRecovery == nil else { return nil }
+        return viewedRequest ?? service.pullRequest.flatMap { $0.isOpen ? $0 : nil }
     }
 
     private var showsOpenRequests: Bool {
@@ -53,7 +55,7 @@ struct CreatePullRequestSheet: View {
                         updateRequests: updateSelectedRequest
                     )
                     .frame(width: 290)
-                    .disabled(progress != nil || service.activeOperation != nil)
+                    .disabled(creationRecovery != nil || progress != nil || service.activeOperation != nil)
                     Divider()
                 }
                 requestPane
@@ -82,12 +84,14 @@ struct CreatePullRequestSheet: View {
 
     private var requestPane: some View {
         VStack(alignment: .leading, spacing: 0) {
-            if service.gitHubAuth.isReady {
+            if creationRecovery == nil, service.gitHubAuth.isReady {
                 lookup
                 Divider()
             }
 
-            if let request = displayedRequest {
+            if let recovery = creationRecovery {
+                creationRecoveryPane(url: recovery.url, reason: recovery.reason)
+            } else if let request = displayedRequest {
                 requestDetails(request)
                 Divider()
                 reviewPane(request)
@@ -129,7 +133,7 @@ struct CreatePullRequestSheet: View {
         VStack(alignment: .leading, spacing: 2) {
             Text("Pull Requests")
                 .font(.headline)
-            if displayedRequest == nil,
+            if creationRecovery == nil, displayedRequest == nil,
                let head = service.pullRequestHeadBranch, let base = baseForDisplay {
                 Text("\(base) ← \(head)")
                     .font(.caption.monospaced())
@@ -177,7 +181,27 @@ struct CreatePullRequestSheet: View {
         return "https://github.com/\(path[0])/\(path[1])/pull/\(number)"
     }
 
-    // MARK: - Form
+    // MARK: - Creation
+
+    private func creationRecoveryPane(url: URL?, reason: String) -> some View {
+        VStack(alignment: .leading, spacing: 8) {
+            Label("Pull request created", systemImage: "checkmark.circle")
+                .font(.headline)
+            if let url {
+                Text("GitTrees couldn’t load the pull request details.")
+                Text(url.absoluteString)
+                    .font(.caption.monospaced())
+                    .textSelection(.enabled)
+            }
+            Text(reason)
+                .font(.callout)
+                .foregroundStyle(.secondary)
+                .lineLimit(4)
+                .textSelection(.enabled)
+        }
+        .padding(16)
+        .frame(maxWidth: .infinity, maxHeight: .infinity, alignment: .topLeading)
+    }
 
     private var form: some View {
         Form {
@@ -343,13 +367,20 @@ struct CreatePullRequestSheet: View {
 
             Spacer(minLength: 0)
 
-            if let request = displayedRequest {
-                Button("Open in Browser") {
-                    Task { await service.openPullRequestInBrowser(request) }
+            if creationRecovery != nil || displayedRequest != nil {
+                if let url = creationRecovery?.url {
+                    Link("Open in Browser", destination: url)
+                    Button("Retry Loading Details", action: retryCreationDetails)
+                        .keyboardShortcut(.defaultAction)
+                        .disabled(progress != nil || service.activeOperation != nil || !service.gitHubAuth.isReady)
+                } else if let request = displayedRequest {
+                    Button("Open in Browser") {
+                        Task { await service.openPullRequestInBrowser(request) }
+                    }
+                    .disabled(progress != nil || service.activeOperation != nil)
                 }
-                .disabled(progress != nil || service.activeOperation != nil)
                 Button("Done") { dismiss() }
-                    .keyboardShortcut(lookupFocused ? nil : .defaultAction)
+                    .keyboardShortcut(lookupFocused || creationRecovery?.url != nil ? nil : .defaultAction)
                     .disabled(progress != nil)
             } else {
                 Button("Cancel", role: .cancel) { dismiss() }
@@ -379,7 +410,8 @@ struct CreatePullRequestSheet: View {
     }
 
     private func create() {
-        guard let head = service.pullRequestHeadBranch else { return }
+        guard creationRecovery == nil, progress == nil,
+              let worktreeID = service.selectedWorktreePath, let head = service.pullRequestHeadBranch else { return }
         let draft = PullRequestDraft(
             title: title.trimmingCharacters(in: .whitespacesAndNewlines),
             body: descriptionText,
@@ -390,14 +422,30 @@ struct CreatePullRequestSheet: View {
         progress = "Creating pull request…"
         Task {
             defer { progress = nil }
-            let result = await service.createPullRequest(draft)
-            if let result {
-                viewedRequest = result
+            // On failure the service presents diagnostics and this form keeps the draft.
+            guard let result = await service.createPullRequest(draft) else { return }
+            switch result {
+            case .created(let request):
+                selectRequest(request)
                 feedback = "Pull request created."
-                openRequestsRevision += 1
+            case .detailsUnavailable(let url, let reason):
+                creationRecovery = (url, reason, worktreeID)
+                lookupFocused = false
             }
-            // Leave failures in lastError: the scrollable presenter opens above this
-            // form, preserving both the complete diagnostics and the user's draft.
+            openRequestsRevision += 1
+        }
+    }
+
+    private func retryCreationDetails() {
+        guard progress == nil, let recovery = creationRecovery, let url = recovery.url else { return }
+        progress = "Loading pull request…"
+        Task {
+            defer { progress = nil }
+            guard let request = await service.retryCreatedPullRequest(url, worktreeID: recovery.worktreeID) else { return }
+            creationRecovery = nil
+            selectRequest(request)
+            feedback = "Pull request created."
+            openRequestsRevision += 1
         }
     }
 

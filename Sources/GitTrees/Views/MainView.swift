@@ -99,6 +99,8 @@ struct MainView: View {
                 )
             case .newBranch(let worktree):
                 NewBranchSheet(worktree: worktree)
+            case .changeUpstream(let worktree):
+                ChangeUpstreamSheet(worktree: worktree)
             case .worktreeAtCommit(let commit):
                 NewWorktreeSheet(preselectedBranch: nil, preselectedCommit: commit)
             case .referenceAtCommit(let kind, let commit):
@@ -149,6 +151,11 @@ struct MainView: View {
             guard let worktree else { return }
             commands.newBranchWorktree = nil
             if service.canCreateBranch(in: worktree) { activeSheet = .newBranch(worktree) }
+        }
+        .onChange(of: commands.changeUpstreamWorktree) { _, worktree in
+            guard let worktree else { return }
+            commands.changeUpstreamWorktree = nil
+            if service.canChangeUpstream(in: worktree) { activeSheet = .changeUpstream(worktree) }
         }
         .onChange(of: commands.newWorkspaceRequested) { _, requested in
             if requested {
@@ -409,6 +416,7 @@ struct MainView: View {
 enum ActiveSheet: Identifiable {
     case newWorktree(movingChanges: Bool)
     case newBranch(Worktree)
+    case changeUpstream(Worktree)
     case worktreeAtCommit(CommitSummary)
     case referenceAtCommit(CreateCommitReferenceSheet.Kind, CommitSummary)
     case stashRecoveryDetails(PresentableError)
@@ -425,6 +433,7 @@ enum ActiveSheet: Identifiable {
         switch self {
         case .newWorktree(let movingChanges): "new-worktree-\(movingChanges)"
         case .newBranch(let worktree): "new-branch-\(worktree.id)"
+        case .changeUpstream(let worktree): "change-upstream-\(worktree.id)"
         case .worktreeAtCommit(let commit): "worktree-at-\(commit.hash)"
         case .referenceAtCommit(let kind, let commit): "\(kind.rawValue)-at-\(commit.hash)"
         case .stashRecoveryDetails(let error): "stash-recovery-\(error.id)"

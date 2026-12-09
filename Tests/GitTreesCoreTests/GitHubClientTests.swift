@@ -55,7 +55,11 @@ struct GitHubClientTests {
             head: "feature/zpl",
             isDraft: true
         )
-        let created = try await client.createPullRequest(worktree: Self.worktree, draft: draft)
+        let result = try await client.createPullRequest(worktree: Self.worktree, draft: draft)
+        guard case .created(let created) = result else {
+            Issue.record("Expected the created pull request details")
+            return
+        }
 
         let create = try #require(runner.commands.first { $0.arguments.contains("create") })
         #expect(create.arguments == [
@@ -90,8 +94,8 @@ struct GitHubClientTests {
         #expect(!create.arguments.contains("--draft"))
     }
 
-    @Test("PR creation retains the created URL when loading details fails")
-    func failedReadBackIncludesCreatedURL() async throws {
+    @Test("PR creation returns the created URL when loading details fails")
+    func failedReadBackReturnsCreatedURL() async throws {
         let runner = MockGitHubRunner()
         let url = "https://github.example.com/team/project/pull/42"
         runner.responder = { command in
@@ -100,16 +104,33 @@ struct GitHubClientTests {
                 : .init(stdout: url + "\n", stderr: "", exitCode: 0)
         }
         let client = GitHubClient(runner: runner)
-        do {
-            _ = try await client.createPullRequest(
-                worktree: Self.worktree,
-                draft: PullRequestDraft(title: "Title", body: "", base: "main", head: "topic")
-            )
-            Issue.record("Expected the details lookup to fail")
-        } catch {
-            #expect(error.localizedDescription.contains(url))
+        let result = try await client.createPullRequest(
+            worktree: Self.worktree,
+            draft: PullRequestDraft(title: "Title", body: "", base: "main", head: "topic")
+        )
+        guard case .detailsUnavailable(let createdURL, let reason) = result else {
+            Issue.record("Expected successful creation with unavailable details")
+            return
         }
+        #expect(createdURL?.absoluteString == url)
+        #expect(reason.contains("could not decode pull request JSON"))
         #expect(runner.commands.last?.arguments.last == url)
+    }
+
+    @Test("a successful create without a URL has unavailable details")
+    func successfulCreationWithoutURL() async throws {
+        let runner = MockGitHubRunner()
+        let client = GitHubClient(runner: runner)
+        let result = try await client.createPullRequest(
+            worktree: Self.worktree,
+            draft: PullRequestDraft(title: "Title", body: "", base: "main", head: "topic")
+        )
+        guard case .detailsUnavailable(let url, _) = result else {
+            Issue.record("Expected successful creation without a URL")
+            return
+        }
+        #expect(url == nil)
+        #expect(runner.commands.count == 1)
     }
 
     @Test("pr view decodes gh's JSON into a PullRequest")

@@ -108,14 +108,16 @@ struct NewWorktreeSheet: View {
 
             switch mode {
             case .existing:
+                let branches = availableBranches
+                let ambiguousNames = ambiguousBranchNames(in: branches)
                 Picker("Branch", selection: $existingBranch) {
-                    ForEach(availableBranches) { branch in
-                        Text(branchLabel(branch, among: availableBranches)).tag(branch.refName)
+                    ForEach(branches) { branch in
+                        Text(branchLabel(branch, ambiguousNames: ambiguousNames)).tag(branch.refName)
                     }
                 }
-                .disabled(availableBranches.isEmpty)
+                .disabled(branches.isEmpty)
 
-                if availableBranches.isEmpty {
+                if branches.isEmpty {
                     Text("No branches are available for a new worktree.")
                         .font(.caption)
                         .foregroundStyle(.secondary)
@@ -163,12 +165,14 @@ struct NewWorktreeSheet: View {
                     .font(.caption)
                     .foregroundStyle(.secondary)
             } else {
+                let branches = startPointOptions
+                let ambiguousNames = ambiguousBranchNames(in: branches)
                 Picker("Start point", selection: $startPoint) {
                     if let commit = preselectedCommit {
                         Text("\(commit.abbreviatedHash) — \(commit.subject)").tag(commit.hash)
                     }
-                    ForEach(startPointOptions) { branch in
-                        Text(branchLabel(branch, among: startPointOptions)).tag(branch.refName)
+                    ForEach(branches) { branch in
+                        Text(branchLabel(branch, ambiguousNames: ambiguousNames)).tag(branch.refName)
                     }
                 }
             }
@@ -313,10 +317,20 @@ struct NewWorktreeSheet: View {
         service.localBranches + (preferences.showRemoteBranches ? service.remoteBranches : [])
     }
 
-    private func branchLabel(_ branch: Branch, among branches: [Branch]) -> String {
-        guard branches.contains(where: { $0.name == branch.name && $0.kind != branch.kind }) else {
-            return branch.name
+    private func ambiguousBranchNames(in branches: [Branch]) -> Set<String> {
+        var localNames: Set<String> = []
+        var remoteNames: Set<String> = []
+        for branch in branches {
+            switch branch.kind {
+            case .local: localNames.insert(branch.name)
+            case .remote: remoteNames.insert(branch.name)
+            }
         }
+        return localNames.intersection(remoteNames)
+    }
+
+    private func branchLabel(_ branch: Branch, ambiguousNames: Set<String>) -> String {
+        guard ambiguousNames.contains(branch.name) else { return branch.name }
         return branch.kind == .local ? "\(branch.name) (local)" : "\(branch.name) (remote)"
     }
 

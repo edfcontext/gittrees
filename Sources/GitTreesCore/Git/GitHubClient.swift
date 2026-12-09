@@ -157,7 +157,7 @@ public final class GitHubClient: Sendable {
     ///
     /// gh handles authentication, hooks and the push of an unpushed branch itself; the
     /// argument vector only states the title, body, base, head and draft flag.
-    public func createPullRequest(worktree: URL, draft: PullRequestDraft) async throws -> PullRequest {
+    public func createPullRequest(worktree: URL, draft: PullRequestDraft) async throws -> PullRequestCreation {
         var arguments = [
             "pr", "create",
             "--title", draft.title,
@@ -169,23 +169,19 @@ public final class GitHubClient: Sendable {
 
         let result = try await runner.run(GitHubCommand(arguments, workingDirectory: worktree))
         // The checkout may have changed, or already have another PR against a different base.
-        guard let url = result.stdoutText.split(whereSeparator: \.isNewline).last
+        guard let reference = result.stdoutText.split(whereSeparator: \.isNewline).last
                 .map({ $0.trimmingCharacters(in: .whitespaces) }),
-              let target = URLComponents(string: url),
+              let target = URLComponents(string: reference),
               target.scheme == "https" || target.scheme == "http",
-              target.host?.isEmpty == false else {
-            throw GitHubError.unexpectedOutput(
-                reason: "gh reported success without a pull request URL. Check GitHub for the new pull request before retrying."
+              target.host?.isEmpty == false, let url = target.url else {
+            return .detailsUnavailable(
+                url: nil, reason: "The GitHub CLI did not return a pull request URL. Check the repository’s open pull requests on GitHub."
             )
         }
         do {
-            return try await pullRequest(url, directory: worktree)
-        } catch is CancellationError {
-            throw CancellationError()
+            return .created(try await pullRequest(url.absoluteString, directory: worktree))
         } catch {
-            throw GitHubError.unexpectedOutput(
-                reason: "the pull request was created at \(url), but its details could not be loaded.\n\n\(error.localizedDescription)"
-            )
+            return .detailsUnavailable(url: url, reason: error.localizedDescription)
         }
     }
 

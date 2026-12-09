@@ -513,7 +513,40 @@ struct StashPullTests {
         #expect(fixture.service.status.behind == 1)
     }
 
-    // MARK: - No upstream
+    // MARK: - Upstream configuration
+
+    @Test("changing upstream targets the worktree from the menu and preserves its checkout")
+    func changeUpstreamInLinkedWorktree() async throws {
+        let fixture = try await Fixture()
+        defer { fixture.cleanUp() }
+
+        let linked = fixture.root.appendingPathComponent("linked", isDirectory: true)
+        try await fixture.git(["remote", "add", "secondary", fixture.remote.path], in: fixture.work)
+        try await fixture.git(["push", "origin", "HEAD:refs/heads/release"], in: fixture.work)
+        try await fixture.git(["fetch", "secondary"], in: fixture.work)
+        try await fixture.git(["worktree", "add", "-b", "topic", linked.path, "origin/main"], in: fixture.work)
+        try await fixture.git(["branch", "--set-upstream-to=origin/main", "topic"], in: linked)
+        let head = try await fixture.git(["rev-parse", "HEAD"], in: linked)
+        let editedFile = linked.appendingPathComponent("file.txt")
+        try "local edit\n".write(to: editedFile, atomically: true, encoding: .utf8)
+        try await fixture.fullRefresh()
+
+        let mainSelection = try #require(fixture.service.selectedWorktree)
+        let worktree = try #require(fixture.service.worktrees.first { $0.branchName == "topic" })
+        let upstream = try #require(fixture.service.remoteBranches.first { $0.name == "secondary/release" })
+        #expect(mainSelection.id != worktree.id)
+        #expect(fixture.service.branch(for: worktree)?.upstreamName == "origin/main")
+
+        #expect(await fixture.service.changeUpstream(in: worktree, to: upstream))
+
+        #expect(fixture.service.selectedWorktree?.id == mainSelection.id)
+        #expect(fixture.service.branch(for: worktree)?.upstreamRef == upstream.refName)
+        #expect(try await fixture.upstream() == "origin/main")
+        #expect(try await fixture.git(["rev-parse", "--symbolic-full-name", "@{u}"], in: linked) == upstream.refName)
+        #expect(try await fixture.git(["symbolic-ref", "--short", "HEAD"], in: linked) == "topic")
+        #expect(try await fixture.git(["rev-parse", "HEAD"], in: linked) == head)
+        #expect(try String(contentsOf: editedFile, encoding: .utf8) == "local edit\n")
+    }
 
     @Test("pulling a branch with no upstream sets tracking to the matching remote branch")
     func pullSetsUpstreamWhenMissing() async throws {
