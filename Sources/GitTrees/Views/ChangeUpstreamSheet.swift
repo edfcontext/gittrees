@@ -20,6 +20,7 @@ struct ChangeUpstreamSheet: View {
             $0.name.localizedStandardContains(query)
         }
         let target = matches.first { $0.refName == selectedRef && $0.refName != current?.upstreamRef }
+        let canEdit = service.canChangeUpstream(in: worktree)
 
         VStack(alignment: .leading, spacing: 14) {
             Text("Change Upstream").font(.headline)
@@ -51,21 +52,18 @@ struct ChangeUpstreamSheet: View {
             }
 
             HStack {
+                Button("Clear Upstream") { save(upstream: nil) }
+                    .disabled(!canEdit || current?.hasUpstream != true)
                 if isSaving { ProgressView().controlSize(.small) }
                 Spacer()
                 Button("Cancel", role: .cancel) { dismiss() }
                     .keyboardShortcut(.cancelAction)
                 Button("Change Upstream") {
                     guard let target else { return }
-                    isSaving = true
-                    Task {
-                        let changed = await service.changeUpstream(in: worktree, to: target)
-                        isSaving = false
-                        if changed { dismiss() }
-                    }
+                    save(upstream: target)
                 }
                 .keyboardShortcut(.defaultAction)
-                .disabled(target == nil || !service.canChangeUpstream(in: worktree))
+                .disabled(target == nil || !canEdit)
             }
         }
         .padding(20)
@@ -74,5 +72,15 @@ struct ChangeUpstreamSheet: View {
         .interactiveDismissDisabled(isSaving)
         .onAppear { searchFocused = true }
         .onChange(of: service.repository?.id) { _, _ in dismiss() }
+    }
+
+    private func save(upstream: Branch?) {
+        guard !isSaving else { return }
+        isSaving = true
+        Task {
+            let changed = await service.changeUpstream(in: worktree, to: upstream)
+            isSaving = false
+            if changed { dismiss() }
+        }
     }
 }

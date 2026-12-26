@@ -217,6 +217,7 @@ public enum GitHubError: Error, LocalizedError, Sendable {
     /// gh's JSON did not match the expected shape.
     case unexpectedOutput(reason: String)
     case pullRequestChanged
+    case pullRequestComparisonMismatch
 
     public var errorDescription: String? {
         switch self {
@@ -236,6 +237,8 @@ public enum GitHubError: Error, LocalizedError, Sendable {
             return "Unexpected output from gh: \(reason)"
         case .pullRequestChanged:
             return "The pull request changed. Refresh its changed files and review the latest diff."
+        case .pullRequestComparisonMismatch:
+            return "The file snapshots differ from GitHub’s review diff. Use the changed-file patch or view the file on GitHub."
         }
     }
 

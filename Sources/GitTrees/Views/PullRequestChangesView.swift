@@ -6,6 +6,7 @@ struct PullRequestChangesView: View {
     @Environment(RepositoryService.self) private var service
     @State private var changes: PullRequestChanges?
     @State private var selectedPath: String?
+    @State private var showsContext = false
     @State private var failure: String?
     @State private var refreshCount = 0
     @State private var loadedRefresh: Int?
@@ -16,6 +17,13 @@ struct PullRequestChangesView: View {
     private struct Query: Equatable {
         let request: PullRequest
         let refresh: Int
+    }
+
+    private struct ComparisonSelection: Hashable {
+        let path: String
+        let base: String?
+        let head: String?
+        let refresh: Int?
     }
 
     var body: some View {
@@ -79,6 +87,12 @@ struct PullRequestChangesView: View {
                 ForEach(changes.files) { file in
                     fileRow(file)
                         .tag(file.id)
+                        .contextMenu {
+                            Button("Compare in Context") {
+                                selectedPath = file.id
+                                showsContext = true
+                            }
+                        }
                 }
             }
             .listStyle(.inset)
@@ -86,7 +100,7 @@ struct PullRequestChangesView: View {
 
             Divider()
             if let file = changes.files.first(where: { $0.id == selectedPath }) {
-                diffPane(file)
+                diffPane(file, request: changes.request)
             } else {
                 message("Select a file to review its diff.", icon: "doc.text")
             }
@@ -111,14 +125,18 @@ struct PullRequestChangesView: View {
         .padding(.vertical, 2)
     }
 
-    private func diffPane(_ file: PullRequestFile) -> some View {
+    private func diffPane(_ file: PullRequestFile, request: PullRequest) -> some View {
         VStack(alignment: .leading, spacing: 0) {
             VStack(alignment: .leading, spacing: 3) {
-                Text(file.filename)
-                    .font(.caption.monospaced())
-                    .lineLimit(1)
-                    .truncationMode(.head)
-                    .textSelection(.enabled)
+                HStack(spacing: 8) {
+                    Text(file.filename)
+                        .font(.caption.monospaced())
+                        .lineLimit(1)
+                        .truncationMode(.head)
+                        .textSelection(.enabled)
+                    Spacer(minLength: 0)
+                    FileComparisonToggle(isOn: $showsContext)
+                }
                 if let previous = file.previousFilename {
                     Text("Previously \(previous)")
                         .font(.caption2.monospaced())
@@ -126,7 +144,7 @@ struct PullRequestChangesView: View {
                         .truncationMode(.head)
                         .foregroundStyle(.secondary)
                 }
-                if file.hasPartialPatch {
+                if !showsContext, file.hasPartialPatch {
                     Text("GitHub returned a partial diff for this file.")
                         .font(.caption)
                         .foregroundStyle(.secondary)
@@ -137,7 +155,14 @@ struct PullRequestChangesView: View {
             .frame(maxWidth: .infinity, alignment: .leading)
             Divider()
 
-            if let patch = file.patch, !patch.isEmpty {
+            if showsContext {
+                FileComparisonView {
+                    try await service.compareInContext(request: request, file: file)
+                }
+                .id(ComparisonSelection(
+                    path: file.id, base: request.baseRefOid, head: request.headRefOid, refresh: loadedRefresh
+                ))
+            } else if let patch = file.patch, !patch.isEmpty {
                 DiffTextView(diff: patch)
             } else {
                 message("GitHub has no text diff for this file.", icon: "doc")

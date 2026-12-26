@@ -69,7 +69,6 @@ struct MainView: View {
         .toolbar { toolbarContent }
         .task { await restoreIfNeeded() }
         .onChange(of: selection) { _, newValue in
-            if newValue != nil { commands.showingDashboard = false }
             applySelection(newValue)
         }
         .onChange(of: service.selectedWorktreePath) { _, newValue in
@@ -225,19 +224,7 @@ struct MainView: View {
 
     @ViewBuilder
     private var detail: some View {
-        if commands.showingDashboard {
-            DashboardView { path in
-                if service.repository?.mainWorktreePath.standardizedFileURL.resolvingSymlinksInPath() == path {
-                    commands.showingDashboard = false
-                } else {
-                    let opensHere = service.repository == nil
-                    Task {
-                        await openRepository(at: path)
-                        if opensHere && service.repository != nil { commands.showingDashboard = false }
-                    }
-                }
-            }
-        } else if service.repository == nil {
+        if service.repository == nil {
             NoRepositoryView(
                 onOpen: { showingOpenPanel = true },
                 onNewWorkspace: { activeSheet = .newWorkspace }
@@ -289,30 +276,27 @@ struct MainView: View {
         }
 
         ToolbarItem(placement: .principal) {
-            @Bindable var commands = commands
-            Picker("View", selection: $commands.showingDashboard) {
-                Text("Repository").tag(false)
-                Text("Dashboard").tag(true)
+            DashboardPicker(isDashboard: false) {
+                session.showDashboard {
+                    openWindow(id: GitTreesScene.repositoryWindowID, value: session.dashboardTab)
+                }
             }
-            .pickerStyle(.segmented)
-            .labelsHidden()
         }
 
         ToolbarItemGroup {
-            if service.activeOperation != nil || service.isRefreshing {
+            if service.activeOperation != nil || service.showsRefreshProgress {
                 ProgressView()
                     .controlSize(.small)
                     .help(service.activeOperation?.label ?? "Refreshing…")
             }
 
             Button {
-                if commands.showingDashboard { commands.dashboardRefresh += 1 }
-                else { service.refresh() }
+                service.refresh()
             } label: {
                 Label("Refresh", systemImage: "arrow.clockwise")
             }
             .help("Refresh (⌘R)")
-            .disabled(service.repository == nil && !commands.showingDashboard)
+            .disabled(service.repository == nil)
 
             Button {
                 activeSheet = .newWorktree(movingChanges: false)
@@ -361,16 +345,16 @@ struct MainView: View {
         guard !hasRestored else { return }
         hasRestored = true
         if let pending = session.takePendingDirectory() {
-            await service.open(directory: pending)
+            if pending.isLaunchRestore {
+                defer { session.finishRestoringWindow() }
+                await service.open(directory: pending.url, until: .allWorktrees)
+            } else {
+                await service.open(directory: pending.url)
+            }
             return
         }
         let urls = preferences.consumeLaunchRestore()
-        guard let first = urls.first else { return }
-        await service.open(directory: first)
-        let extras = Array(urls.dropFirst())
-        guard !extras.isEmpty else { return }
-        session.enqueuePendingDirectories(extras)
-        for _ in extras {
+        session.restoreAtLaunch(urls, firstService: service) { [openWindow] in
             openWindow(id: GitTreesScene.repositoryWindowID)
         }
     }

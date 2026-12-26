@@ -1,9 +1,14 @@
 import AppKit
 import GitTreesCore
+import OSLog
 import SwiftUI
 
 enum GitTreesScene {
     static let repositoryWindowID = "repository"
+}
+
+struct DashboardTab: Codable, Hashable {
+    let sessionID: UUID
 }
 
 /// Shared across windows: which repository is key (for Settings) and paths newly
@@ -13,18 +18,34 @@ enum GitTreesScene {
 final class AppSession {
     /// Empty service used by Settings when no repository window is key.
     let inactiveService: RepositoryService
+    let dashboard = DashboardState()
+    // A tab value restored from an earlier launch belongs to the repository restore flow.
+    let dashboardTab = DashboardTab(sessionID: UUID())
+    private(set) weak var dashboardWindow: NSWindow?
+    private(set) var dashboardHasFocus = false
+    weak var keyRepositoryWindow: NSWindow?
+    private weak var dashboardHost: NSWindow?
     weak var keyService: RepositoryService?
     weak var keyCommands: AppCommands?
     var showSetup = false
     var setupWindowID: ObjectIdentifier?
     var didConsiderSetup = false
+    struct PendingDirectory {
+        let url: URL
+        let isLaunchRestore: Bool
+    }
+
     /// Consumed FIFO by windows as they appear.
-    private var pendingDirectories: [URL] = []
+    private var pendingDirectories: [PendingDirectory] = []
+    private var launchRestoreDirectories: ArraySlice<URL> = []
+    private var launchRestoreInFlight = 0
+    private var openLaunchRestoreWindow: (() -> Void)?
+    private let launchTime = ContinuousClock.now
+    private static let startupLog = Logger(subsystem: "local.gittrees.app", category: "Startup")
+    private static let launchRestoreLimit = 3
     /// Live repository windows, keyed by their service identity.
     private var liveWindowIDs: Set<ObjectIdentifier> = []
-    /// Weak refs so activation can refresh every open repository, not only the
-    /// window that happens to be key — `didBecomeKey` often does not fire when
-    /// the app is reactivated by the Dock or a click on an already-focused pane.
+    /// Keep the native window with its service so activation can skip hidden tabs.
     private var liveServices: [ObjectIdentifier: WeakRepositoryService] = [:]
     /// The process-wide session, so `AppDelegate` can refresh on `applicationDidBecomeActive`.
     weak static var current: AppSession?
@@ -45,22 +66,82 @@ final class AppSession {
     }
 
     func enqueuePendingDirectory(_ url: URL) {
-        pendingDirectories.append(url)
+        pendingDirectories.append(PendingDirectory(url: url, isLaunchRestore: false))
     }
 
-    func enqueuePendingDirectories(_ urls: [URL]) {
-        pendingDirectories.append(contentsOf: urls)
-    }
-
-    func takePendingDirectory() -> URL? {
+    func takePendingDirectory() -> PendingDirectory? {
         guard !pendingDirectories.isEmpty else { return nil }
         return pendingDirectories.removeFirst()
+    }
+
+    /// Keep the startup queue with the app so closing the first window cannot strand it.
+    func restoreAtLaunch(
+        _ directories: [URL],
+        firstService: RepositoryService,
+        openWindow: @escaping () -> Void
+    ) {
+        guard let first = directories.first else { return }
+        launchRestoreDirectories = directories.dropFirst()
+        openLaunchRestoreWindow = openWindow
+        Task {
+            await firstService.open(directory: first, until: .selectedWorktree)
+            let hasStatus = firstService.worktreeStatusRevision > 0
+            Self.startupLog.notice("Initial repository load finished in \(self.launchElapsedMilliseconds, privacy: .public) ms, selected status ready: \(hasStatus, privacy: .public)")
+            openNextRestoreWindows()
+        }
+    }
+
+    func finishRestoringWindow() {
+        launchRestoreInFlight -= 1
+        openNextRestoreWindows()
+    }
+
+    private func openNextRestoreWindows() {
+        guard let openLaunchRestoreWindow, !Self.isTerminating else { return }
+        while launchRestoreInFlight < Self.launchRestoreLimit,
+              let directory = launchRestoreDirectories.popFirst() {
+            launchRestoreInFlight += 1
+            pendingDirectories.append(PendingDirectory(url: directory, isLaunchRestore: true))
+            openLaunchRestoreWindow()
+        }
+        if launchRestoreInFlight == 0 {
+            self.openLaunchRestoreWindow = nil
+            let openCount = Set(openRepositoryServices.compactMap { $0.repository?.id }).count
+            Self.startupLog.notice("Launch restore finished in \(self.launchElapsedMilliseconds, privacy: .public) ms, open repositories: \(openCount, privacy: .public)")
+        }
+    }
+
+    private var launchElapsedMilliseconds: Int64 {
+        let elapsed = launchTime.duration(to: .now).components
+        return elapsed.seconds * 1_000 + elapsed.attoseconds / 1_000_000_000_000_000
     }
 
     func registerWindow(_ service: RepositoryService) {
         let id = ObjectIdentifier(service)
         liveWindowIDs.insert(id)
-        liveServices[id] = WeakRepositoryService(service)
+        if liveServices[id] == nil { liveServices[id] = WeakRepositoryService(service) }
+    }
+
+    func attachRepositoryWindow(_ window: NSWindow, to service: RepositoryService) {
+        registerWindow(service)
+        liveServices[ObjectIdentifier(service)]?.window = window
+        if let content = window.contentView, let sidebar = repositorySidebar(in: content), sidebar.allowsFullHeightLayout {
+            sidebar.allowsFullHeightLayout = false
+        }
+    }
+
+    // Keep AppKit's tab bar above the sidebar so Dashboard and repository tabs share its origin.
+    private func repositorySidebar(in view: NSView) -> NSSplitViewItem? {
+        if let split = view as? NSSplitView,
+           let controller = split.delegate as? NSSplitViewController,
+           let leading = controller.splitViewItems.first,
+           leading.behavior == .sidebar {
+            return leading
+        }
+        for child in view.subviews {
+            if let sidebar = repositorySidebar(in: child) { return sidebar }
+        }
+        return nil
     }
 
     /// Repository services belonging to windows that are currently open. Consumers
@@ -69,13 +150,93 @@ final class AppSession {
         liveServices.values.compactMap(\.service)
     }
 
-    /// Re-reads every open repository. Called when GitTrees becomes the active app
-    /// again, so Changes pick up edits made in an IDE without requiring a click
-    /// inside the window first.
-    func refreshAllOnActivation() {
+    func showDashboard(openWindow: () -> Void) {
+        if let dashboardWindow {
+            selectTab(dashboardWindow)
+        } else {
+            dashboardHost = keyRepositoryWindow
+            openWindow()
+        }
+    }
+
+    func attachDashboard(_ window: NSWindow) {
+        guard dashboardWindow !== window else { return }
+        dashboardWindow = window
+        let host = dashboardHost ?? keyRepositoryWindow
+        dashboardHost = nil
+        if let host, host.tabbedWindows?.contains(where: { $0 === window }) != true {
+            window.tabbingIdentifier = host.tabbingIdentifier
+            host.addTabbedWindow(window, ordered: .above)
+        }
+        selectTab(window)
+    }
+
+    func dashboardDidClose() {
+        dashboardWindow = nil
+        dashboardHasFocus = false
+    }
+
+    func dashboardFocusChanged(_ window: NSWindow) {
+        dashboardHasFocus = window.isKeyWindow
+    }
+
+    func showRepositoryTab(openWindow: () -> Void) {
+        let tabs = dashboardWindow?.tabbedWindows ?? []
+        let recent = keyRepositoryWindow.flatMap { window in tabs.first { $0 === window } }
+        if let window = recent ?? tabs.first(where: { $0 !== dashboardWindow }) {
+            selectTab(window)
+        } else if let keyRepositoryWindow {
+            selectTab(keyRepositoryWindow)
+        } else {
+            openWindow()
+        }
+    }
+
+    func focusOpenRepository(at path: URL) -> Bool {
+        let target = path.standardizedFileURL.resolvingSymlinksInPath().path
+        let matches = liveServices.values.compactMap { entry -> NSWindow? in
+            guard let repository = entry.service?.repository,
+                  repository.mainWorktreePath.standardizedFileURL.resolvingSymlinksInPath().path == target else {
+                return nil
+            }
+            return entry.window
+        }
+        let group = dashboardWindow?.tabGroup
+        guard let window = matches.first(where: { $0.tabGroup === group }) ?? matches.first else { return false }
+        selectTab(window)
+        return true
+    }
+
+    private func selectTab(_ window: NSWindow) {
+        if !window.isKeyWindow { window.makeKeyAndOrderFront(nil) }
+    }
+
+    func loadDashboard(preferences: PreferencesService, refresh: Bool = false) {
+        dashboard.load(refresh: refresh) {
+            let paths = preferences.recentRepositories.map(\.path)
+                + self.openRepositoryServices.compactMap { $0.repository?.mainWorktreePath }
+            let unique = Set(paths.map { $0.standardizedFileURL.resolvingSymlinksInPath() })
+            let sorted = unique.sorted { $0.path.localizedStandardCompare($1.path) == .orderedAscending }
+            let client = GitClient(runner: GitProcessRunner(executablePath: preferences.gitExecutablePath))
+            return try await client.dashboardRepositories(at: sorted)
+        }
+    }
+
+    /// Returning via the Dock may not send another didBecomeKey. Refresh the
+    /// selected tab of each visible window even if it hasn't regained key yet.
+    /// Background tabs catch up through didBecomeKey when selected.
+    func refreshVisibleRepositoriesOnActivation() {
+        guard openLaunchRestoreWindow == nil else { return }
         for box in liveServices.values {
+            guard let window = box.window, window.isVisible, !window.isMiniaturized,
+                  (window.tabGroup?.selectedWindow ?? window) === window else { continue }
             box.service?.refreshOnWindowActivation()
         }
+    }
+
+    func refreshOnWindowActivation(_ service: RepositoryService) {
+        guard openLaunchRestoreWindow == nil else { return }
+        service.refreshOnWindowActivation()
     }
 
     /// Drops the closed window from the restore list unless this is a quit — closing
@@ -85,7 +246,7 @@ final class AppSession {
         let id = ObjectIdentifier(service)
         liveWindowIDs.remove(id)
         liveServices.removeValue(forKey: id)
-        let quitting = AppSession.isTerminating || liveWindowIDs.isEmpty
+        let quitting = AppSession.isTerminating || (liveWindowIDs.isEmpty && dashboardWindow == nil)
         guard !quitting, let repository = service.repository else { return }
         preferences.forgetOpen(repository.mainWorktreePath.path)
     }
@@ -94,6 +255,7 @@ final class AppSession {
 /// Weak box so `AppSession` can iterate live windows without retaining them.
 private final class WeakRepositoryService {
     weak var service: RepositoryService?
+    weak var window: NSWindow?
     init(_ service: RepositoryService) { self.service = service }
 }
 
@@ -131,12 +293,19 @@ struct GitTreesApp: App {
     }
 
     var body: some Scene {
-        WindowGroup(id: GitTreesScene.repositoryWindowID) {
-            RepositoryWindow(
-                preferences: preferences,
-                launcher: launcher,
-                session: session
-            )
+        WindowGroup(id: GitTreesScene.repositoryWindowID, for: DashboardTab.self) { tab in
+            if tab.wrappedValue == session.dashboardTab {
+                DashboardView()
+                    .environment(preferences)
+                    .environment(session)
+                    .navigationTitle("Dashboard")
+                    .background(WindowConfigurator(onBecomeKey: session.dashboardFocusChanged,
+                                                   onWillClose: session.dashboardDidClose,
+                                                   onAttach: session.attachDashboard,
+                                                   onResignKey: session.dashboardFocusChanged))
+            } else {
+                RepositoryWindow(preferences: preferences, launcher: launcher, session: session)
+            }
         }
         .windowToolbarStyle(.unified)
         .defaultSize(width: 1160, height: 720)
@@ -162,6 +331,7 @@ struct GitTreesApp: App {
         }
         .defaultSize(width: 640, height: 620)
     }
+
 }
 
 /// One window, one open repository. Windows do not share `RepositoryService`.
@@ -189,14 +359,17 @@ struct RepositoryWindow: View {
             .environment(session)
             .frame(minWidth: 860, minHeight: 520)
             .background(
-                WindowConfigurator {
+                WindowConfigurator { window in
+                    session.attachRepositoryWindow(window, to: service)
+                    session.keyRepositoryWindow = window
                     session.keyService = service
                     session.keyCommands = commands
-                    service.refreshOnWindowActivation()
-                } onAppActive: {
-                    service.refreshOnWindowActivation()
+                    session.refreshOnWindowActivation(service)
                 } onWillClose: {
+                    if session.keyService === service { session.keyRepositoryWindow = nil }
                     session.windowWillClose(service, preferences: preferences)
+                } onAttach: { window in
+                    session.attachRepositoryWindow(window, to: service)
                 }
             )
             .onAppear {
@@ -228,11 +401,12 @@ final class AppDelegate: NSObject, NSApplicationDelegate {
     }
 
     func applicationDidBecomeActive(_ notification: Notification) {
-        AppSession.current?.refreshAllOnActivation()
+        AppSession.current?.refreshVisibleRepositoriesOnActivation()
     }
 
     func applicationShouldTerminate(_ sender: NSApplication) -> NSApplication.TerminateReply {
         AppSession.markTerminating()
+        AppSession.current?.dashboardWindow?.close()
         return .terminateNow
     }
 
@@ -249,8 +423,6 @@ final class AppDelegate: NSObject, NSApplicationDelegate {
 @MainActor
 @Observable
 final class AppCommands {
-    var showingDashboard = false
-    var dashboardRefresh = 0
     var openRepositoryRequested = false
     var newWorktreeRequested = false
     var newBranchWorktree: Worktree?
@@ -357,11 +529,11 @@ private struct GitTreesCommands: Commands {
 
         CommandGroup(after: .toolbar) {
             Button("Refresh") {
-                if commands?.showingDashboard == true { commands?.dashboardRefresh += 1 }
+                if session.dashboardHasFocus { session.loadDashboard(preferences: preferences, refresh: true) }
                 else { service?.refresh() }
             }
-                .keyboardShortcut("r", modifiers: .command)
-                .disabled(service?.repository == nil && commands?.showingDashboard != true)
+                .keyboardShortcut(session.dashboardHasFocus ? nil : KeyboardShortcut("r", modifiers: .command))
+                .disabled(session.dashboardHasFocus ? session.dashboard.isScanning : service?.repository == nil)
         }
 
         CommandGroup(after: .sidebar) {
@@ -459,4 +631,5 @@ private struct GitTreesCommands: Commands {
             .disabled(service?.selectedWorktree == nil)
         }
     }
+
 }

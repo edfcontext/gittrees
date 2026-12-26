@@ -145,11 +145,14 @@ struct MergeTests {
     func candidatesExcludeCurrentBranch() async throws {
         let fixture = try await Fixture()
         defer { fixture.cleanUp() }
+        #expect(!fixture.service.hasMergeCandidates)
+        #expect(!fixture.service.canMerge)
         try await fixture.branchAddingFile("feature", named: "other.txt", contents: "from feature\n")
 
         let names = fixture.service.mergeCandidates.map(\.name)
         #expect(names.contains("feature"))
         #expect(!names.contains("main"))
+        #expect(fixture.service.hasMergeCandidates)
         #expect(fixture.service.canMerge)
     }
 

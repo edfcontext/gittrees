@@ -31,8 +31,7 @@ public final class GitClient: Sendable {
         let insideMarker = "true\n".utf8
         let worktreeRoot = topLevel.flatMap { result -> URL? in
             guard result.stdout.starts(with: insideMarker) else { return nil }
-            // Remove Git's terminating LF. The path may itself end in whitespace.
-            let path = String(decoding: result.stdout.dropFirst(insideMarker.count).dropLast(), as: UTF8.self)
+            let path = decodePath(result.stdout.dropFirst(insideMarker.count))
             guard !path.isEmpty else { return nil }
             return URL(fileURLWithPath: path, isDirectory: true)
         }
@@ -43,10 +42,11 @@ public final class GitClient: Sendable {
             }
         }
 
-        let commonDir = try await run(
+        let commonDirResult = try await run(
             ["rev-parse", "--path-format=absolute", "--git-common-dir"],
             in: directory
-        ).trimmedStdout
+        )
+        let commonDir = decodePath(commonDirResult.stdout)
         guard !commonDir.isEmpty else {
             throw GitError.notARepository(path: directory.path)
         }
@@ -61,6 +61,12 @@ public final class GitClient: Sendable {
             isBare: worktreeRoot == nil || (main?.isBare ?? false)
         )
         return (repository, worktreeRoot ?? mainPath)
+    }
+
+    private func decodePath(_ output: Data) -> String {
+        // Remove Git's terminating LF. The path may itself end in whitespace.
+        let pathBytes = output.last == 0x0A ? output.dropLast() : output
+        return String(decoding: pathBytes, as: UTF8.self)
     }
 
     /// Runs `git init` in an existing directory.
@@ -766,24 +772,41 @@ public final class GitClient: Sendable {
         return preview
     }
 
-    /// `git stash push`, returning the new stash commit.
-    ///
-    /// Returns nil when there was nothing to stash: Git reports "No local changes to
-    /// save" and exits zero, so the only reliable signal is whether `refs/stash` moved.
-    /// The commit hash — rather than `stash@{0}` — is what later steps address, because
-    /// a reflog selector means a different entry the moment anything else stashes.
+    /// `git stash push`, returning the commit published by this invocation, or nil if it was a no-op.
     public func stashPush(
         worktree: URL,
         message: String,
         includeUntracked: Bool = true
     ) async throws -> String? {
-        let before = try await stashTip(directory: worktree)
         var arguments = ["stash", "push"]
         if includeUntracked { arguments.append("--include-untracked") }
         arguments += ["--message", message]
-        _ = try await run(arguments, in: worktree)
-        guard let after = try await stashTip(directory: worktree), after != before else { return nil }
-        return after
+
+        // Capture the update from Git itself. Reading the shared ref afterward can
+        // observe another worktree's push, and a transfer marker would change the saved message.
+        let files = FileManager.default
+        let directory = files.temporaryDirectory.appendingPathComponent("gittrees-stash-\(UUID())")
+        try files.createDirectory(at: directory, withIntermediateDirectories: false, attributes: [.posixPermissions: 0o700])
+        defer { try? files.removeItem(at: directory) }
+        let traceURL = directory.appendingPathComponent("refs-trace")
+        let result = try await run(arguments, in: worktree, environmentOverrides: [
+            "GIT_TRACE_REFS": traceURL.path,
+            "GIT_TRACE_BARE": "1",
+            "LC_ALL": "C"
+        ])
+        if result.trimmedStdout == "No local changes to save" { return nil }
+
+        // Git's ref trace is diagnostic output. Require exactly one successful
+        // stash transaction and treat missing or ambiguous output as an error.
+        let update = #/(?m)^transaction \{\n0: refs\/stash \S+ -> ([0-9a-f]{40}|[0-9a-f]{64}) \([^\n]*\n\}\nfinish: 0$/#
+        guard let trace = try? Data(contentsOf: traceURL) else {
+            throw GitError.stashCreationUnidentified
+        }
+        let matches = String(decoding: trace, as: UTF8.self).matches(of: update)
+        guard matches.count == 1, let commit = matches.first?.1, commit.contains(where: { $0 != "0" }) else {
+            throw GitError.stashCreationUnidentified
+        }
+        return String(commit)
     }
 
     /// Give temporary stashes a unique message so concurrent pushes cannot make a
@@ -839,16 +862,6 @@ public final class GitClient: Sendable {
             return String(fields[1])
         }
         return nil
-    }
-
-    private func stashTip(directory: URL) async throws -> String? {
-        let result = try await run(
-            ["rev-parse", "--verify", "--quiet", "refs/stash"],
-            in: directory,
-            acceptableExitCodes: [0, 1]
-        )
-        let value = result.trimmedStdout
-        return value.isEmpty ? nil : value
     }
 
     /// The commit `HEAD` resolves to, used as the start point that guarantees a stash
@@ -1068,7 +1081,9 @@ public final class GitClient: Sendable {
         branch: String? = nil,
         strategy: PullStrategy = .merge
     ) async throws -> String {
-        var arguments = ["pull", strategy.flag]
+        // Keep other local branches fixed, as in an explicit rebase.
+        var arguments = strategy == .rebase ? ["-c", "rebase.updateRefs=false"] : []
+        arguments.append(contentsOf: ["pull", strategy.flag])
         if let remote, !remote.isEmpty {
             arguments.append(remote)
             if let branch, !branch.isEmpty { arguments.append(branch) }
@@ -1143,39 +1158,75 @@ public final class GitClient: Sendable {
     }
 
     /// Names the local branch explicitly so a checkout change cannot redirect the update.
-    func setUpstream(worktree: URL, branch: String, to ref: String) async throws {
-        _ = try await run(["branch", "--set-upstream-to=\(ref)", "--", branch], in: worktree)
+    func setUpstream(worktree: URL, branch: String, to ref: String?) async throws {
+        let option = ref.map { "--set-upstream-to=\($0)" } ?? "--unset-upstream"
+        _ = try await run(["branch", option, "--", branch], in: worktree)
     }
 
-    /// Pushes the current branch.
-    ///
-    /// `setUpstream` adds `--set-upstream <remote> <branch>` for a branch that has never
-    /// been pushed, which requires knowing which remote to publish to.
+    /// Pushes one branch. Publication requires a named remote and sets tracking
+    /// to the same branch name on that remote.
     public func push(
         worktree: URL,
         remote: String? = nil,
-        setUpstream: Bool = false
+        setUpstream: Bool = false,
+        expectedBranchRef: String? = nil
     ) async throws -> String {
-        var arguments = ["push"]
+        let head = try await run(["symbolic-ref", "--quiet", "HEAD"], in: worktree, acceptableExitCodes: [0, 1])
+        let sourceRef = String(head.stdoutText.dropLast())
+        guard sourceRef.hasPrefix(RefName.localPrefix) else { throw GitError.pushRequiresBranch }
+        guard expectedBranchRef == nil || expectedBranchRef == sourceRef else { throw GitError.pushSelectionChanged }
+
+        let selectedRemote = remote.flatMap { $0.isEmpty ? nil : $0 }
+        let destinationRemote: String
+        var destinationRef = sourceRef
+        var arguments = ["push", "--no-follow-tags", "--recurse-submodules=no"]
         if setUpstream {
-            guard let remote, !remote.isEmpty else {
+            guard let selectedRemote else {
                 throw GitError.unexpectedOutput(
                     reason: "publishing a branch needs a remote to push it to",
-                    arguments: arguments
+                    arguments: ["push"]
                 )
             }
-            guard let branch = try await currentBranch(worktree: worktree) else {
-                throw GitError.unexpectedOutput(
-                    reason: "cannot set an upstream for a detached HEAD",
-                    arguments: arguments
+            destinationRemote = selectedRemote
+            arguments.append("--set-upstream")
+        } else {
+            let branch = String(sourceRef.dropFirst(RefName.localPrefix.count))
+            let trackingRemote = try await pushConfigValues("branch.\(branch).remote", in: worktree).last
+            if let selectedRemote {
+                destinationRemote = selectedRemote
+            } else {
+                destinationRemote = try await defaultPushRemote(
+                    worktree: worktree, branch: branch, trackingRemote: trackingRemote
                 )
             }
-            arguments.append(contentsOf: ["--set-upstream", remote, branch])
-        } else if let remote, !remote.isEmpty {
-            arguments.append(remote)
+            if destinationRemote == trackingRemote {
+                // Read the server-side ref directly, even if it has no local fetch mapping.
+                let upstreams = try await pushConfigValues("branch.\(branch).merge", in: worktree)
+                if let upstream = upstreams.first {
+                    guard upstreams.count == 1, upstream.hasPrefix(RefName.localPrefix) else {
+                        throw GitError.pushUpstreamUnavailable
+                    }
+                    destinationRef = upstream
+                }
+            }
         }
+        // A fully qualified source and destination bypass push.default and remote push refspecs.
+        arguments += ["--", destinationRemote, "\(sourceRef):\(destinationRef)"]
         let result = try await run(arguments, in: worktree)
         return result.stdoutText + result.stderrText
+    }
+
+    private func defaultPushRemote(worktree: URL, branch: String, trackingRemote: String?) async throws -> String {
+        if let remote = try await pushConfigValues("branch.\(branch).pushRemote", in: worktree).last { return remote }
+        if let remote = try await pushConfigValues("remote.pushDefault", in: worktree).last { return remote }
+        if let trackingRemote { return trackingRemote }
+        let names = try await remoteNames(repository: worktree)
+        return names.count == 1 ? names[0] : "origin"
+    }
+
+    private func pushConfigValues(_ key: String, in worktree: URL) async throws -> [String] {
+        let result = try await run(["config", "--null", "--get-all", key], in: worktree, acceptableExitCodes: [0, 1])
+        return Array(result.stdoutText.components(separatedBy: "\0").dropLast())
     }
 
     /// Configured remote names, in Git's order.

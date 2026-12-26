@@ -8,22 +8,25 @@ import SwiftUI
 /// `window.title` here too made the two race — whichever ran last won — so the
 /// same window showed the bare name in one moment and a prefixed name the next.
 struct WindowConfigurator: NSViewRepresentable {
-    var onBecomeKey: () -> Void = {}
-    var onAppActive: () -> Void = {}
+    var onBecomeKey: (NSWindow) -> Void = { _ in }
     var onWillClose: () -> Void = {}
+    var onAttach: (NSWindow) -> Void = { _ in }
+    var onResignKey: ((NSWindow) -> Void)?
 
     func makeNSView(context: Context) -> BecomeKeyView {
         let view = BecomeKeyView()
         view.onBecomeKey = onBecomeKey
-        view.onAppActive = onAppActive
         view.onWillClose = onWillClose
+        view.onAttach = onAttach
+        view.onResignKey = onResignKey
         return view
     }
 
     func updateNSView(_ view: BecomeKeyView, context: Context) {
         view.onBecomeKey = onBecomeKey
-        view.onAppActive = onAppActive
         view.onWillClose = onWillClose
+        view.onAttach = onAttach
+        view.onResignKey = onResignKey
         view.window?.minSize = NSSize(width: 860, height: 520)
         // Session restore is ours: reopen the repositories that were open, not
         // however many empty windows AppKit last snapshot.
@@ -34,9 +37,10 @@ struct WindowConfigurator: NSViewRepresentable {
 /// Observes its window becoming key so each repository window can register as the
 /// target for Settings and menu commands.
 final class BecomeKeyView: NSView {
-    var onBecomeKey: () -> Void = {}
-    var onAppActive: () -> Void = {}
+    var onBecomeKey: (NSWindow) -> Void = { _ in }
     var onWillClose: () -> Void = {}
+    var onAttach: (NSWindow) -> Void = { _ in }
+    var onResignKey: ((NSWindow) -> Void)?
     private var didNotifyClose = false
 
     override func viewDidMoveToWindow() {
@@ -44,18 +48,24 @@ final class BecomeKeyView: NSView {
         NotificationCenter.default.removeObserver(self)
         didNotifyClose = false
         guard let window else { return }
+        DispatchQueue.main.async { [weak self, weak window] in
+            guard let self, let window, self.window === window, !self.didNotifyClose else { return }
+            self.onAttach(window)
+        }
         NotificationCenter.default.addObserver(
             self,
             selector: #selector(becameKey),
             name: NSWindow.didBecomeKeyNotification,
             object: window
         )
-        NotificationCenter.default.addObserver(
-            self,
-            selector: #selector(appBecameActive),
-            name: NSApplication.didBecomeActiveNotification,
-            object: nil
-        )
+        if onResignKey != nil {
+            NotificationCenter.default.addObserver(
+                self,
+                selector: #selector(resignedKey),
+                name: NSWindow.didResignKeyNotification,
+                object: window
+            )
+        }
         NotificationCenter.default.addObserver(
             self,
             selector: #selector(willClose),
@@ -63,9 +73,7 @@ final class BecomeKeyView: NSView {
             object: window
         )
         if window.isKeyWindow {
-            DispatchQueue.main.async { [onBecomeKey] in
-                onBecomeKey()
-            }
+            becameKey()
         }
     }
 
@@ -74,18 +82,14 @@ final class BecomeKeyView: NSView {
     }
 
     @objc private func becameKey() {
-        DispatchQueue.main.async { [onBecomeKey] in
-            onBecomeKey()
+        DispatchQueue.main.async { [weak self] in
+            guard let self, let window = self.window, !self.didNotifyClose else { return }
+            self.onBecomeKey(window)
         }
     }
 
-    @objc private func appBecameActive() {
-        // Do not require `isKeyWindow`. Activation is posted before the window is
-        // key again (Dock click, click on an already-focused pane), so that guard
-        // skipped the refresh until a later view update.
-        DispatchQueue.main.async { [onAppActive] in
-            onAppActive()
-        }
+    @objc private func resignedKey() {
+        if let window { onResignKey?(window) }
     }
 
     @objc private func willClose() {

@@ -1,30 +1,67 @@
+import AppKit
 import GitTreesCore
 import SwiftUI
+
+@MainActor
+@Observable
+final class DashboardState {
+    typealias Snapshot = (repositories: [DashboardRepository], issues: [String])
+
+    private(set) var snapshot: Snapshot?
+    private(set) var isScanning = false
+
+    func load(refresh: Bool = false, scan: @escaping () async throws -> Snapshot) {
+        guard !isScanning, refresh || snapshot == nil else { return }
+        isScanning = true
+        Task {
+            defer { isScanning = false }
+            if let result = try? await scan() { snapshot = result }
+        }
+    }
+}
+
+struct DashboardPicker: NSViewRepresentable {
+    let isDashboard: Bool
+    let switchView: () -> Void
+
+    func makeCoordinator() -> Coordinator { Coordinator() }
+
+    func makeNSView(context: Context) -> NSSegmentedControl {
+        let control = NSSegmentedControl(labels: ["Repository", "Dashboard"], trackingMode: .selectOne,
+                                         target: context.coordinator, action: #selector(Coordinator.select(_:)))
+        control.setAccessibilityLabel("View")
+        return control
+    }
+
+    func updateNSView(_ control: NSSegmentedControl, context: Context) {
+        context.coordinator.currentSegment = isDashboard ? 1 : 0
+        context.coordinator.switchView = switchView
+        control.selectedSegment = context.coordinator.currentSegment
+    }
+
+    @MainActor
+    final class Coordinator: NSObject {
+        var currentSegment = 0
+        var switchView: () -> Void = {}
+
+        @objc func select(_ control: NSSegmentedControl) {
+            guard control.selectedSegment != currentSegment else { return }
+            // Each tab owns its toolbar. Leave this control on the tab it represents.
+            control.selectedSegment = currentSegment
+            // Let the control finish processing its click before AppKit swaps toolbars.
+            DispatchQueue.main.async(execute: switchView)
+        }
+    }
+}
 
 struct DashboardView: View {
     @Environment(PreferencesService.self) private var preferences
     @Environment(AppSession.self) private var session
-    @Environment(AppCommands.self) private var commands
-    @Environment(\.scenePhase) private var scenePhase
-    let open: (URL) -> Void
+    @Environment(\.openWindow) private var openWindow
 
-    private struct Scan: Equatable {
-        let paths: [URL]
-        let executable: String
-        let revision: Int
-    }
-
-    private var scan: Scan {
-        let paths = preferences.recentRepositories.map(\.path)
-            + session.openRepositoryServices.compactMap { $0.repository?.mainWorktreePath }
-        let unique = Set(paths.map { $0.standardizedFileURL.resolvingSymlinksInPath() })
-        return Scan(paths: unique.sorted { $0.path.localizedStandardCompare($1.path) == .orderedAscending },
-                    executable: preferences.gitExecutablePath, revision: commands.dashboardRefresh)
-    }
-
-    @State private var repositories: [DashboardRepository] = []
-    @State private var problems: [String] = []
-    @State private var loading = true
+    private var repositories: [DashboardRepository] { session.dashboard.snapshot?.repositories ?? [] }
+    private var problems: [String] { session.dashboard.snapshot?.issues ?? [] }
+    private var loading: Bool { session.dashboard.isScanning }
 
     var body: some View {
         ScrollView {
@@ -62,9 +99,21 @@ struct DashboardView: View {
             .frame(maxWidth: .infinity)
         }
         .background(Color(nsColor: .windowBackgroundColor))
-        .task(id: scan) { await reload(scan) }
-        .onChange(of: scenePhase) { _, phase in
-            if phase == .active { commands.dashboardRefresh += 1 }
+        .task { session.loadDashboard(preferences: preferences) }
+        .toolbar {
+            ToolbarItem(placement: .principal) {
+                DashboardPicker(isDashboard: true) { showRepositoryTab() }
+            }
+            ToolbarItem {
+                Button {
+                    session.loadDashboard(preferences: preferences, refresh: true)
+                } label: {
+                    Label("Refresh", systemImage: "arrow.clockwise")
+                }
+                .help("Refresh (⌘R)")
+                .keyboardShortcut("r", modifiers: .command)
+                .disabled(loading)
+            }
         }
     }
 
@@ -85,7 +134,7 @@ struct DashboardView: View {
             }
             Divider()
             if rows.isEmpty {
-                Text(Self.emptyMessage(empty, loading: loading, hasIssues: !problems.isEmpty))
+                Text(Self.emptyMessage(empty, loading: session.dashboard.snapshot == nil, hasIssues: !problems.isEmpty))
                     .foregroundStyle(.secondary)
             }
             ForEach(rows) { repo in
@@ -118,12 +167,20 @@ struct DashboardView: View {
         return confirmed
     }
 
-    private func reload(_ request: Scan) async {
-        loading = true
-        let client = GitClient(runner: GitProcessRunner(executablePath: request.executable))
-        guard let result = try? await client.dashboardRepositories(at: request.paths), !Task.isCancelled else { return }
-        repositories = result.repositories
-        problems = result.issues
-        loading = false
+    private func showRepositoryTab() {
+        session.showRepositoryTab { openWindow(id: GitTreesScene.repositoryWindowID) }
+    }
+
+    private func open(_ path: URL) {
+        if session.focusOpenRepository(at: path) { return }
+        if let service = session.keyService, service.repository == nil {
+            Task {
+                await service.open(directory: path)
+                if service.repository != nil { showRepositoryTab() }
+            }
+        } else {
+            session.enqueuePendingDirectory(path)
+            openWindow(id: GitTreesScene.repositoryWindowID)
+        }
     }
 }

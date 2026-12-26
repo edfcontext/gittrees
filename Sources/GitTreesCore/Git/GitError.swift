@@ -75,7 +75,11 @@ public enum GitError: Error, LocalizedError, Sendable {
     case renameSelectionChanged(String)
     case renameSourceOccupied(String)
     case unsafeStashDeletion
+    case stashCreationUnidentified
     case stashTransferUnavailable
+    case pushRequiresBranch
+    case pushSelectionChanged
+    case pushUpstreamUnavailable
     case forcePushDestinationUnavailable
     case forcePushSelectionChanged
     /// A transfer of uncommitted changes was asked for in a worktree that has none.
@@ -118,8 +122,16 @@ public enum GitError: Error, LocalizedError, Sendable {
             return "GitTrees could not safely restore the rename at “\(path)”. Move any replacement file out of the way or undo the rename in Git."
         case .unsafeStashDeletion:
             return "GitTrees could not safely remove this stash. Refresh the stash list and review it in Git."
+        case .stashCreationUnidentified:
+            return "Git finished stashing, but GitTrees could not identify the new entry. Refresh the stash list before trying again."
         case .stashTransferUnavailable:
             return "Git reported saving the changes, but the temporary stash is no longer listed. Refresh the stash list before trying again."
+        case .pushRequiresBranch:
+            return "Check out a branch before pushing this worktree."
+        case .pushSelectionChanged:
+            return "The checked-out branch has changed. Refresh Changes and review the branch before pushing."
+        case .pushUpstreamUnavailable:
+            return "Push requires a single upstream branch on the destination remote. Review the branch’s upstream configuration."
         case .forcePushDestinationUnavailable:
             return "Force push requires one configured push destination and a fetched remote branch to review."
         case .forcePushSelectionChanged:

@@ -1,3 +1,4 @@
+import AppKit
 import GitTreesCore
 import SwiftUI
 
@@ -13,6 +14,7 @@ struct RepositorySidebar: View {
     let onRequestRemoval: (Worktree) -> Void
     let onRequestLock: (Worktree) -> Void
     @State private var branchToDelete: Branch?
+    @State private var titlebarOverlap: CGFloat = 0
 
     var body: some View {
         VStack(spacing: 0) {
@@ -39,6 +41,8 @@ struct RepositorySidebar: View {
 
             pruneFooter
         }
+        .padding(.top, titlebarOverlap)
+        .background(SidebarTitlebarOverlap(overlap: $titlebarOverlap))
         .sheet(item: $branchToDelete) { branch in
             DeleteBranchSheet(branch: branch) {
                 if selection == .branch(branch.refName) {
@@ -65,7 +69,7 @@ struct RepositorySidebar: View {
 
                 Spacer(minLength: 0)
 
-                if service.isRefreshing {
+                if service.showsRefreshProgress {
                     ProgressView().controlSize(.small).scaleEffect(0.6)
                 }
             }
@@ -124,5 +128,52 @@ struct RepositorySidebar: View {
     /// `/Users/me/Development/summit` -> `~/Development/summit`.
     static func abbreviate(_ url: URL) -> String {
         (url.path as NSString).abbreviatingWithTildeInPath
+    }
+}
+
+/// AppKit can extend the sidebar under the tab strip even when its split item uses a short sidebar.
+private struct SidebarTitlebarOverlap: NSViewRepresentable {
+    @Binding var overlap: CGFloat
+
+    func makeNSView(context: Context) -> MeasuringView { MeasuringView() }
+
+    func updateNSView(_ view: MeasuringView, context: Context) {
+        view.onMeasure = { height in
+            if overlap != height { overlap = height }
+        }
+        view.scheduleMeasurement()
+    }
+
+    final class MeasuringView: NSView {
+        var onMeasure: (CGFloat) -> Void = { _ in }
+        private var contentLayoutObservation: NSKeyValueObservation?
+        private var measurementScheduled = false
+
+        override func viewDidMoveToWindow() {
+            super.viewDidMoveToWindow()
+            contentLayoutObservation = window?.observe(\.contentLayoutRect, options: [.new]) { [weak self] _, _ in
+                DispatchQueue.main.async { self?.scheduleMeasurement() }
+            }
+            scheduleMeasurement()
+        }
+
+        override func layout() {
+            super.layout()
+            scheduleMeasurement()
+        }
+
+        override func hitTest(_ point: NSPoint) -> NSView? { nil }
+
+        func scheduleMeasurement() {
+            guard !measurementScheduled else { return }
+            measurementScheduled = true
+            DispatchQueue.main.async { [weak self] in
+                guard let self else { return }
+                self.measurementScheduled = false
+                guard let window = self.window else { return }
+                let top = self.convert(self.bounds, to: nil).maxY
+                self.onMeasure(max(0, top - window.contentLayoutRect.maxY))
+            }
+        }
     }
 }

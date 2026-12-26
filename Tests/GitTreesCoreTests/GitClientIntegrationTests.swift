@@ -106,6 +106,40 @@ struct GitClientIntegrationTests {
         #expect(!fromMain.isBare)
     }
 
+    @Test("bare repositories whose names differ by a trailing space have distinct identities and remotes")
+    func discoveryPreservesBareRepositoryPathWhitespace() async throws {
+        let fixture = try await Fixture()
+        defer { fixture.cleanUp() }
+
+        let plain = fixture.worktreeRoot("bare.git")
+        let spaced = fixture.worktreeRoot("bare.git ")
+        let plainRemote = "https://example.com/plain.git"
+        let spacedRemote = "https://example.com/spaced.git"
+        for (path, remote) in [(plain, plainRemote), (spaced, spacedRemote)] {
+            try await fixture.git(["clone", "--quiet", "--bare", "--no-hardlinks", fixture.repository.path, path.path])
+            try await fixture.git(["remote", "set-url", "origin", remote], in: path)
+        }
+
+        let plainRepository = try await fixture.client.discoverRepository(at: plain)
+        let spacedRepository = try await fixture.client.discoverRepository(at: spaced)
+        #expect(plainRepository.id != spacedRepository.id)
+
+        let repositories = [(plainRepository, plain, plainRemote), (spacedRepository, spaced, spacedRemote)]
+        for (repository, path, remote) in repositories {
+            let expectedPath = path.resolvingSymlinksInPath().path
+            #expect(repository.isBare)
+            #expect(repository.id == expectedPath)
+            #expect(repository.commandDirectory.path == expectedPath)
+            let remotes = try await fixture.client.remotes(repository: repository.commandDirectory)
+            #expect(remotes.map(\.fetchURL) == [remote])
+        }
+
+        let linked = fixture.worktreeRoot("linked checkout")
+        try await fixture.git(["worktree", "add", "-qb", "topic", linked.path], in: spaced)
+        let linkedRepository = try await fixture.client.discoverRepository(at: linked)
+        #expect(linkedRepository == spacedRepository)
+    }
+
     @Test("a directory outside any repository is rejected")
     func discoveryOutsideRepository() async throws {
         let empty = URL(fileURLWithPath: NSTemporaryDirectory(), isDirectory: true)
@@ -938,6 +972,53 @@ struct GitClientIntegrationTests {
 
     // MARK: - Stash list and diff
 
+    private struct InterveningStashRunner: GitRunning {
+        let otherWorktree: URL
+        let message: String
+        private let git = GitProcessRunner()
+
+        func run(_ command: GitCommand) async throws -> GitResult {
+            let result = try await git.run(command)
+            if command.arguments.starts(with: ["stash", "push"]) {
+                // Stash in the sibling after the real push exits and before the client sees its result.
+                _ = try await git.run(GitCommand(
+                    ["stash", "push", "--message", message], workingDirectory: otherWorktree
+                ))
+            }
+            return result
+        }
+    }
+
+    @Test("manual stash push returns its own commit when a sibling pushes the same message")
+    func stashPushIdentifiesItsOwnCommit() async throws {
+        let fixture = try await Fixture()
+        defer { fixture.cleanUp() }
+
+        // Both stashes have the same base and reflog subject, even including Git's branch label.
+        try await fixture.git(["switch", "--quiet", "--detach"])
+        let sibling = fixture.worktreeRoot("sibling")
+        try await fixture.git(["worktree", "add", "--quiet", "--detach", sibling.path])
+        try fixture.write("hello\nmanual edit\n", to: "README.md")
+        try "hello\nsibling edit\n".write(
+            to: sibling.appendingPathComponent("README.md"), atomically: true, encoding: .utf8
+        )
+
+        let message = "same stash message"
+        let client = GitClient(runner: InterveningStashRunner(otherWorktree: sibling, message: message))
+        let commit = try #require(try await client.stashPush(worktree: fixture.repository, message: message))
+        let stashes = try await client.stashes(repository: fixture.repository)
+        try #require(stashes.count == 2)
+        #expect(stashes.map(\.message) == [message, message])
+        #expect(commit == stashes[1].commit)
+        #expect(commit != stashes[0].commit)
+        let diff = try await client.stashDiff(repository: fixture.repository, commit: commit)
+        #expect(diff.contains("+manual edit"))
+        #expect(!diff.contains("+sibling edit"))
+        let subjects = try await fixture.git(["stash", "list", "--format=%gs"]).stdoutText.split(separator: "\n")
+        #expect(subjects == ["On (no branch): \(message)", "On (no branch): \(message)"])
+        #expect(try await fixture.git(["show", "-s", "--format=%B", commit]).trimmedStdout == subjects[1])
+    }
+
     @Test("the stash list reports each entry's message, branch and commit, newest first")
     func listsStashes() async throws {
         let fixture = try await Fixture()
@@ -1014,11 +1095,16 @@ struct GitClientIntegrationTests {
 
         try fixture.write("hello\nedited\n", to: "README.md")
         try fixture.write("scratch\n", to: "leftover.txt")
-        _ = try await client.stashPush(
+        let created = try await client.stashPush(
             worktree: fixture.repository,
             message: "tracked only",
             includeUntracked: false
         )
+        let commit = try #require(created)
+        #expect(try await client.stashes(repository: fixture.repository).map(\.commit) == [commit])
+        let diff = try await client.stashDiff(repository: fixture.repository, commit: commit)
+        #expect(diff.contains("+edited"))
+        #expect(!diff.contains("leftover.txt"))
 
         // The tracked edit is stashed; the untracked file is still on disk and reported.
         let status = try await client.statusSummary(worktree: fixture.repository)
@@ -1072,10 +1158,32 @@ struct GitClientIntegrationTests {
         let fixture = try await Fixture()
         defer { fixture.cleanUp() }
 
-        // Git prints "No local changes to save" and exits zero, so the only usable
-        // signal is that refs/stash did not move.
         let stash = try await fixture.client.stashPush(worktree: fixture.repository, message: "nothing")
         #expect(stash == nil)
+        #expect(try await fixture.client.stashes(repository: fixture.repository).isEmpty)
+    }
+
+    @Test("a sibling's stash does not turn a no-op into a successful stash", arguments: [true, false])
+    func stashPushIgnoresSiblingStashAfterNoOp(includeUntracked: Bool) async throws {
+        let fixture = try await Fixture()
+        defer { fixture.cleanUp() }
+
+        let sibling = fixture.worktreeRoot("sibling")
+        try await fixture.git(["worktree", "add", "--quiet", "--detach", sibling.path])
+        try "hello\nsibling edit\n".write(
+            to: sibling.appendingPathComponent("README.md"), atomically: true, encoding: .utf8
+        )
+        if !includeUntracked { try fixture.write("scratch\n", to: "leftover.txt") }
+
+        let message = "same stash message"
+        let client = GitClient(runner: InterveningStashRunner(otherWorktree: sibling, message: message))
+        let stash = try await client.stashPush(
+            worktree: fixture.repository, message: message, includeUntracked: includeUntracked
+        )
+        #expect(stash == nil)
+        #expect(try await client.stashes(repository: fixture.repository).map(\.message) == [message])
+        let status = try await client.statusSummary(worktree: fixture.repository)
+        #expect(status.changes.map(\.path) == (includeUntracked ? [] : ["leftover.txt"]))
     }
 
     @Test("a stash selector is resolved by commit, not by position in the stack")

@@ -495,6 +495,38 @@ struct StashPullTests {
         #expect(try fixture.fileContents() == "LOCAL-line1\nline2\nREMOTE-line3\n")
     }
 
+    @Test("a rebase pull preserves other local branches even with rebase.updateRefs enabled", arguments: [false, true])
+    func rebasePullPreservesOtherBranches(stashChanges: Bool) async throws {
+        let fixture = try await Fixture()
+        defer { fixture.cleanUp() }
+
+        try await fixture.git(["config", "rebase.updateRefs", "true"], in: fixture.work)
+        try await fixture.git(["config", "rebase.backend", "merge"], in: fixture.work)
+        try await fixture.commitLocal(line1: "LOCAL-line1")
+        try await fixture.git(["branch", "--no-track", "retained"], in: fixture.work)
+        let originalHead = try await fixture.git(["rev-parse", "refs/heads/main"], in: fixture.work)
+        try await fixture.pushRemoteChange(line3: "REMOTE-line3")
+        let remoteHead = try await fixture.git(["rev-parse", "refs/remotes/origin/main"], in: fixture.work)
+
+        if stashChanges {
+            try fixture.localEdit(line1: "STASHED-line1")
+            try await fixture.settle()
+            await fixture.service.stashPullAndReapply(strategy: .rebase)
+        } else {
+            await fixture.service.pull(strategy: .rebase)
+        }
+        try await fixture.settle()
+
+        try #require(fixture.service.lastError == nil)
+        #expect(try await fixture.git(["rev-parse", "refs/heads/main^"], in: fixture.work) == remoteHead)
+        #expect(try await fixture.git(["show", "refs/heads/main:file.txt"], in: fixture.work)
+            == "LOCAL-line1\nline2\nREMOTE-line3")
+        #expect(try await fixture.git(["rev-parse", "refs/heads/retained"], in: fixture.work) == originalHead)
+        let firstLine = stashChanges ? "STASHED-line1" : "LOCAL-line1"
+        #expect(try fixture.fileContents() == "\(firstLine)\nline2\nREMOTE-line3\n")
+        #expect(try await fixture.stashCount() == 0)
+    }
+
     @Test("a fast-forward-only pull refuses a divergent branch, cleanly")
     func fastForwardOnlyPullRefusesDivergence() async throws {
         let fixture = try await Fixture()
@@ -548,6 +580,40 @@ struct StashPullTests {
         #expect(try String(contentsOf: editedFile, encoding: .utf8) == "local edit\n")
     }
 
+    @Test("clearing tracking preserves both branches and leaves other worktrees alone", arguments: [false, true])
+    func clearUpstreamInLinkedWorktree(upstreamGone: Bool) async throws {
+        let fixture = try await Fixture()
+        defer { fixture.cleanUp() }
+
+        let linked = fixture.root.appendingPathComponent("linked", isDirectory: true)
+        try await fixture.git(["push", "origin", "HEAD:refs/heads/release"], in: fixture.work)
+        try await fixture.git(["worktree", "add", "--track", "-b", "topic", linked.path, "origin/release"],
+                              in: fixture.work)
+        let head = try await fixture.git(["rev-parse", "HEAD"], in: linked)
+        if upstreamGone {
+            try await fixture.git(["update-ref", "-d", "refs/remotes/origin/release"], in: fixture.work)
+        }
+        try await fixture.fullRefresh()
+
+        let mainSelection = try #require(fixture.service.selectedWorktree)
+        let worktree = try #require(fixture.service.worktrees.first { $0.branchName == "topic" })
+        let branch = try #require(fixture.service.branch(for: worktree))
+        #expect(branch.upstreamName == "origin/release")
+        #expect(branch.upstreamIsGone == upstreamGone)
+
+        #expect(await fixture.service.changeUpstream(in: worktree, to: nil))
+
+        let updated = try #require(fixture.service.branch(for: worktree))
+        #expect(!updated.hasUpstream)
+        #expect(fixture.service.selectedWorktree?.id == mainSelection.id)
+        #expect(try await fixture.upstream() == "origin/main")
+        #expect(try await fixture.git(["symbolic-ref", "--short", "HEAD"], in: linked) == "topic")
+        #expect(try await fixture.git(["rev-parse", "HEAD"], in: linked) == head)
+        let remoteHead = try await fixture.git(["--git-dir", fixture.remote.path, "rev-parse", "refs/heads/release"],
+                                               in: fixture.root)
+        #expect(remoteHead == head)
+    }
+
     @Test("pulling a branch with no upstream sets tracking to the matching remote branch")
     func pullSetsUpstreamWhenMissing() async throws {
         let fixture = try await Fixture()
@@ -568,6 +634,34 @@ struct StashPullTests {
         #expect(fixture.service.lastError == nil)
         #expect(try await fixture.upstream() == "origin/main")
         #expect(try fixture.fileContents() == "line1\nline2\nREMOTE-line3\n")
+    }
+
+    @Test("pull sets the remote upstream when its short name also names a local branch", arguments: [false, true])
+    func pullSetsUpstreamWithAmbiguousBranchName(stashChanges: Bool) async throws {
+        let fixture = try await Fixture()
+        defer { fixture.cleanUp() }
+
+        try await fixture.unsetUpstream()
+        try await fixture.git(["branch", "--no-track", "origin/main"], in: fixture.work)
+        try await fixture.pushRemoteChange(line3: "REMOTE-line3")
+        try await fixture.fullRefresh()
+        try #require(fixture.service.selectedBranchNeedsUpstream)
+
+        if stashChanges {
+            try fixture.localEdit(line1: "LOCAL-line1")
+            try await fixture.settle()
+            await fixture.service.stashPullAndReapply()
+        } else {
+            await fixture.service.pull()
+        }
+        try await fixture.settle()
+
+        try #require(fixture.service.lastError == nil)
+        let upstream = try await fixture.git(["rev-parse", "--symbolic-full-name", "@{u}"], in: fixture.work)
+        #expect(upstream == "refs/remotes/origin/main")
+        let firstLine = stashChanges ? "LOCAL-line1" : "line1"
+        #expect(try fixture.fileContents() == "\(firstLine)\nline2\nREMOTE-line3\n")
+        #expect(try await fixture.stashCount() == 0)
     }
 
     @Test("pulling a branch with no upstream and no matching remote branch explains why")

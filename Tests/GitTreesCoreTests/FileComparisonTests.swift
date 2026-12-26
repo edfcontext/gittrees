@@ -33,6 +33,31 @@ struct FileComparisonTests {
         ])
     }
 
+    @Test("PR snapshots add context outside a partial review patch and reject a mismatched original")
+    func comparePullRequestSnapshots() async throws {
+        let client = GitClient()
+        let original = Data("start\nold\nmiddle\nend\n".utf8)
+        let updated = Data("start\nnew\nextra\nmiddle\nfinish\n".utf8)
+        let file = PullRequestFile(
+            filename: "review.txt", previousFilename: nil, status: "modified", additions: 3, deletions: 2,
+            patch: "@@ -2 +2,2 @@\n-old\n+new\n+extra"
+        )
+        let comparison = try #require(try await client.compareInContext(
+            original: original, updated: updated, file: file
+        ))
+        #expect(comparison.text == " start\n-old\n+new\n+extra\n middle\n-end\n+finish")
+        #expect(comparison.sideBySide.original.map(\.oldNumber) == [1, 2, nil, 3, 4])
+        #expect(comparison.sideBySide.updated.map(\.newNumber) == [1, 2, 3, 4, 5])
+
+        let failure = await #expect(throws: GitHubError.self) {
+            try await client.compareInContext(original: updated, updated: updated, file: file)
+        }
+        guard case .pullRequestComparisonMismatch? = failure else {
+            Issue.record("Expected the comparison to reject mismatched snapshots")
+            return
+        }
+    }
+
     @Test("A comparison includes the entire file and uses the selected side of the index")
     func workspaceAndCommitComparison() async throws {
         let fixture = try await GitClientIntegrationTests.Fixture()

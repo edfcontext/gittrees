@@ -284,6 +284,47 @@ struct GitHubClientTests {
         #expect(runner.commands.first?.workingDirectory == Self.worktree)
     }
 
+    @Test("A renamed PR file reads its old path at the merge base and new path at the pinned head")
+    func reviewFileSnapshots() async throws {
+        let runner = MockGitHubRunner()
+        var request = openRequest()
+        let base = String(repeating: "a", count: 40)
+        let head = String(repeating: "b", count: 40)
+        let mergeBase = String(repeating: "c", count: 40)
+        let blob = String(repeating: "d", count: 40)
+        request.baseRefOid = base
+        request.headRefOid = head
+
+        let compare = "repos/o/r/compare/\(base)...\(head)?per_page=1"
+        let original = "repos/o/r/contents/folder/old%20%23%5B1%5D?ref=\(mergeBase)"
+        let updated = "repos/o/r/contents/folder/new%20%3F%251?ref=\(head)"
+        let rawBlob = "repos/o/r/git/blobs/\(blob)"
+        runner.responder = { command in
+            let output: String
+            switch command.arguments.last {
+            case compare: output = "\(mergeBase)\n"
+            case original: output = #"{"type":"file","sha":"unused","encoding":"base64","content":"b2xkCg=="}"#
+            case updated: output = #"{"type":"file","sha":"\#(blob)","encoding":"none","content":""}"#
+            case rawBlob: output = "new\r\n"
+            default: output = ""
+            }
+            return .init(stdout: output, stderr: "", exitCode: 0)
+        }
+        let file = try JSONDecoder().decode(PullRequestFile.self, from: Data(#"""
+            {"filename":"folder/new ?%1","previous_filename":"folder/old #[1]","status":"renamed",
+             "additions":1,"deletions":1,"patch":"@@ -1 +1 @@\n-old\n+new"}
+            """#.utf8))
+
+        let snapshots = try #require(try await GitHubClient(runner: runner).pullRequestFileSnapshots(
+            file, request: request, directory: Self.worktree
+        ))
+
+        #expect(snapshots.original == Data("old\n".utf8))
+        #expect(snapshots.updated == Data("new\r\n".utf8))
+        #expect(Set(runner.commands.compactMap { $0.arguments.last }) == [compare, original, updated, rawBlob])
+        #expect(runner.commands.allSatisfy { $0.workingDirectory == Self.worktree })
+    }
+
     @Test("PR checks preserve failures and pending states returned with a nonzero exit status")
     func pullRequestChecks() async throws {
         let runner = MockGitHubRunner()

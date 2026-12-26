@@ -15,6 +15,19 @@ public final class GitHubClient: Sendable {
         let steps: [Step]?
     }
 
+    private struct RepositoryFile: Decodable {
+        let type: String
+        let sha: String
+        let encoding: String?
+        let content: String?
+        let submoduleURL: String?
+
+        private enum CodingKeys: String, CodingKey {
+            case type, sha, encoding, content
+            case submoduleURL = "submodule_git_url"
+        }
+    }
+
     /// The JSON fields requested from `gh pr view`; must match `PullRequest`'s keys.
     static let pullRequestFields = "number,url,title,state,isDraft,baseRefName,headRefName,headRefOid,author,baseRefOid,changedFiles"
 
@@ -312,6 +325,81 @@ public final class GitHubClient: Sendable {
         throw GitHubError.pullRequestChanged
     }
 
+    func pullRequestFileSnapshots(
+        _ file: PullRequestFile, request: PullRequest, directory: URL
+    ) async throws -> (original: Data, updated: Data)? {
+        let target = try Self.pullRequestAPITarget(request)
+        guard let base = request.baseRefOid, let head = request.headRefOid,
+              Self.isObjectID(base), Self.isObjectID(head) else {
+            throw GitHubError.unexpectedOutput(reason: "reload the pull request to verify its base and head commits")
+        }
+        let path = target.repositoryPath
+
+        // Diff from the common ancestor so unrelated changes on the target branch
+        // do not appear in the review. Every lookup uses a pinned commit ID.
+        async let updated: Data? = file.status == "removed" ? Data() : repositoryFile(
+            file.filename, revision: head, host: target.host, repositoryPath: path, directory: directory
+        )
+        let original: Data?
+        if file.status == "added" {
+            original = Data()
+        } else {
+            let result = try await runner.run(GitHubCommand(
+                ["api", "--hostname", target.host, "--jq", ".merge_base_commit.sha",
+                 "\(path)/compare/\(base)...\(head)?per_page=1"],
+                workingDirectory: directory
+            ))
+            let mergeBase = result.trimmedStdout
+            guard Self.isObjectID(mergeBase) else {
+                throw GitHubError.unexpectedOutput(reason: "could not resolve the pull request's merge base")
+            }
+            original = try await repositoryFile(
+                file.previousFilename ?? file.filename, revision: mergeBase,
+                host: target.host, repositoryPath: path, directory: directory
+            )
+        }
+        guard let original, let updated = try await updated else { return nil }
+        return (original, updated)
+    }
+
+    private func repositoryFile(
+        _ filename: String, revision: String, host: String, repositoryPath: String, directory: URL
+    ) async throws -> Data? {
+        let pathCharacters = CharacterSet(charactersIn: "abcdefghijklmnopqrstuvwxyzABCDEFGHIJKLMNOPQRSTUVWXYZ0123456789-._~/")
+        guard let path = filename.addingPercentEncoding(withAllowedCharacters: pathCharacters) else {
+            throw GitHubError.unexpectedOutput(reason: "could not encode the changed file's path")
+        }
+        let result = try await runner.run(GitHubCommand(
+            ["api", "--hostname", host, "-H", "Accept: application/vnd.github.object+json",
+             "\(repositoryPath)/contents/\(path)?ref=\(revision)"],
+            workingDirectory: directory
+        ))
+        guard let file = try? JSONDecoder().decode(RepositoryFile.self, from: result.stdout) else {
+            throw GitHubError.unexpectedOutput(reason: "could not decode the changed file's contents")
+        }
+        guard file.submoduleURL == nil, file.type == "file" || file.type == "symlink" else { return nil }
+        if file.encoding == "base64", let content = file.content,
+           let decoded = Data(base64Encoded: content, options: .ignoreUnknownCharacters) {
+            return decoded
+        }
+        // The Contents API omits inline data for larger files. Read the raw blob
+        // so line endings and other bytes arrive intact.
+        guard Self.isObjectID(file.sha) else {
+            throw GitHubError.unexpectedOutput(reason: "invalid blob ID for the changed file")
+        }
+        return try await runner.run(GitHubCommand(
+            ["api", "--hostname", host, "--allow-escape-sequences",
+             "-H", "Accept: application/vnd.github.raw+json", "\(repositoryPath)/git/blobs/\(file.sha)"],
+            workingDirectory: directory
+        )).stdout
+    }
+
+    private static func isObjectID(_ value: String) -> Bool {
+        (value.utf8.count == 40 || value.utf8.count == 64) && value.utf8.allSatisfy {
+            (48...57).contains($0) || (65...70).contains($0) || (97...102).contains($0)
+        }
+    }
+
     public func perform(
         _ action: PullRequestAction, on pr: PullRequest, directory: URL
     ) async throws -> GitResult {
@@ -344,12 +432,15 @@ public final class GitHubClient: Sendable {
         return try await runner.run(GitHubCommand(arguments, workingDirectory: directory))
     }
 
-    private static func pullRequestAPITarget(_ pr: PullRequest) throws -> (host: String, path: String) {
+    private static func pullRequestAPITarget(
+        _ pr: PullRequest
+    ) throws -> (host: String, path: String, repositoryPath: String) {
         guard let repository = GitHubRepositoryURL(pr.url), repository.path.count == 2,
               repository.path[0] == "pull", Int(repository.path[1]) == pr.number, pr.number > 0 else {
             throw GitHubError.unexpectedOutput(reason: "invalid pull request URL")
         }
-        return (repository.host, "repos/\(repository.name)/pulls/\(pr.number)")
+        let repositoryPath = "repos/\(repository.name)"
+        return (repository.host, "\(repositoryPath)/pulls/\(pr.number)", repositoryPath)
     }
 
     private static func decodePullRequest(_ data: Data) throws -> PullRequest {

@@ -15,25 +15,28 @@ struct BranchList: View {
     let onDeleteBranch: (Branch) -> Void
 
     var body: some View {
+        let local = service.localBranches
+        let remote = preferences.showRemoteBranches ? service.remoteBranches : []
+
         Section {
-            ForEach(service.localBranches) { branch in
+            ForEach(local) { branch in
                 BranchRow(branch: branch, worktree: service.worktree(for: branch))
                     .tag(SidebarItem.branch(branch.refName))
                     .contextMenu { menu(for: branch) }
             }
         } header: {
-            SectionHeaderLabel(title: "Branches", count: service.localBranches.count)
+            SectionHeaderLabel(title: "Branches", count: local.count)
         }
 
-        if preferences.showRemoteBranches && !service.remoteBranches.isEmpty {
+        if !remote.isEmpty {
             Section {
-                ForEach(service.remoteBranches) { branch in
+                ForEach(remote) { branch in
                     BranchRow(branch: branch, worktree: nil)
                         .tag(SidebarItem.branch(branch.refName))
                         .contextMenu { remoteMenu(for: branch) }
                 }
             } header: {
-                SectionHeaderLabel(title: "Remote Branches", count: service.remoteBranches.count)
+                SectionHeaderLabel(title: "Remote Branches", count: remote.count)
             }
         }
     }

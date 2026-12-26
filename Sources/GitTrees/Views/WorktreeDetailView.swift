@@ -16,7 +16,6 @@ struct WorktreeDetailView: View {
     @Environment(RepositoryService.self) private var service
     @Environment(PreferencesService.self) private var preferences
     @Environment(WorkspaceLauncher.self) private var launcher
-    @Environment(\.scenePhase) private var scenePhase
 
     let worktree: Worktree
     let onRequestRemoval: (Worktree) -> Void
@@ -77,15 +76,6 @@ struct WorktreeDetailView: View {
             }
         }
         .background(GitTreesUI.barBackground)
-        // Re-read status when the app returns to the foreground. The service also refreshes
-        // from AppKit activation notifications, but a mutation made from that detached path
-        // is sometimes missed by this already-mounted view (the Changes list then stays
-        // stale until a manual Refresh or a tab switch). Driving the refresh from a
-        // SwiftUI-observed `scenePhase` change keeps the view in the update cycle, the way
-        // the Refresh button does.
-        .onChange(of: scenePhase) { _, phase in
-            if phase == .active { service.refreshSelectedWorktree() }
-        }
         .confirmationDialog(
             "Restore Stash in New Worktree?",
             isPresented: Binding(
@@ -502,11 +492,14 @@ struct WorktreeHeaderBar: View {
     }
 
     private var pushHelp: String {
+        guard let branch = worktree.branchName else {
+            return "Check out a branch before pushing."
+        }
         guard service.selectedBranchNeedsUpstream else {
-            return service.selectedRemote.map { "git push \($0) (⇧⌘U)" } ?? "git push (⇧⌘U)"
+            return service.selectedRemote.map { "Push \(branch) to \($0) (⇧⌘U)" } ?? "Push \(branch) (⇧⌘U)"
         }
         let remote = service.remoteForPublishing ?? "<remote>"
-        return "git push --set-upstream \(remote) \(worktree.branchName ?? "")"
+        return "Publish \(branch) to \(remote) and set its upstream."
     }
 
     private var mergeHelp: String {
@@ -516,7 +509,7 @@ struct WorktreeHeaderBar: View {
         guard let into = worktree.branchName else {
             return "Check out a branch before merging or rebasing."
         }
-        guard !service.mergeCandidates.isEmpty else {
+        guard service.hasMergeCandidates else {
             return "No other branch to merge."
         }
         return "Merge another branch into \(into), or rebase \(into) onto another branch. Review both branches before starting."
