@@ -33,6 +33,10 @@ struct PushTests {
         fixture.service.selectedRemote = "origin"
         await fixture.service.push()
 
+        let selected = try #require(fixture.service.selectedWorktree)
+        let force = await fixture.service.prepareForcePush(for: selected)
+        #expect(force?.destinationName == "origin/\(upstream)")
+        #expect(force?.expectedCommit == main)
         #expect(fixture.service.lastError == nil)
         #expect(try await fixture.git(["rev-parse", "refs/heads/\(upstream)"], in: server) == main)
         #expect(try await fixture.git(["rev-parse", "refs/heads/topic"], in: server) == topicBefore)
@@ -102,6 +106,77 @@ struct PushTests {
 
         #expect(fixture.service.lastError?.title == "Push Failed")
         #expect(try await fixture.git(["for-each-ref", "refs/heads"], in: server).isEmpty)
+    }
+
+    @Test("publication respects an upstream outside the fetch refspec")
+    func narrowFetch() async throws {
+        let f = try await MergeTests.Fixture()
+        defer { f.cleanUp() }
+        let origin = try await addRemote("origin", to: f)
+        let upstream = try await addRemote("upstream", to: f)
+        try await f.git(["push", "-u", "upstream", "main:published"], in: f.work)
+        try await f.git(["config", "remote.upstream.fetch", "+refs/heads/x:refs/remotes/upstream/x"], in: f.work)
+        try await f.git(["commit", "--allow-empty", "-qm", "next"], in: f.work)
+        let tip = try await f.git(["rev-parse", "HEAD"], in: f.work)
+        try await f.fullRefresh()
+        await f.service.push(setUpstream: true)
+        #expect(f.service.lastError == nil)
+        #expect(try await f.git(["rev-parse", "published"], in: upstream) == tip)
+        #expect(try await f.git(["for-each-ref", "refs/heads"], in: origin).isEmpty)
+        #expect(try await f.git(["config", "branch.main.remote"], in: f.work) == "upstream")
+        #expect(try await f.git(["config", "branch.main.merge"], in: f.work) == "refs/heads/published")
+    }
+
+    @Test("initial publication uses live push defaults", arguments: ["remote.pushDefault", "branch.main.pushRemote"])
+    func automaticPublication(key: String) async throws {
+        let f = try await MergeTests.Fixture()
+        defer { f.cleanUp() }
+        let origin = try await addRemote("origin", to: f)
+        _ = try await addRemote("fork", to: f)
+        try await f.fullRefresh()
+        try await f.git(["config", "remote.pushDefault", "origin"], in: f.work)
+        try await f.git(["config", key, "fork"], in: f.work)
+        await f.service.push()
+        #expect(f.service.lastError == nil)
+        #expect(try await f.git(["config", "branch.main.remote"], in: f.work) == "fork")
+        #expect(try await f.git(["for-each-ref", "refs/heads"], in: origin).isEmpty)
+    }
+
+    @Test("remote details show all effective push URLs separately from fetch")
+    func multipleEndpoints() async throws {
+        let f = try await MergeTests.Fixture()
+        defer { f.cleanUp() }
+        let origin = try await addRemote("origin", to: f)
+        let a = try await addRemote("a", to: f)
+        let b = try await addRemote("b", to: f)
+        for url in [a, b] {
+            try await f.git(["remote", "set-url", "--add", "--push", "origin", url.path], in: f.work)
+        }
+        try await f.fullRefresh()
+        let remote = try #require(f.service.remotes.first { $0.name == "origin" })
+        #expect(remote.fetchURL == origin.path)
+        #expect(remote.pushURLs == [a.path, b.path])
+        #expect(remote.endpointSummary.contains(a.path))
+        #expect(remote.endpointSummary.contains(b.path))
+    }
+
+    @Test("push preserves Git's check for unpublished submodule commits")
+    func checksSubmodules() async throws {
+        let f = try await MergeTests.Fixture()
+        defer { f.cleanUp() }
+        let server = try await addRemote("origin", to: f)
+        try await f.git(["push", "-u", "origin", "main"], in: f.work)
+        let previous = try await f.git(["rev-parse", "main"], in: server)
+        try await f.git(["-c", "protocol.file.allow=always", "submodule", "add", "-b", "main",
+                         server.path, "child"], in: f.work)
+        try await f.git(["-c", "user.name=Test", "-c", "user.email=test@example.com",
+                         "commit", "--allow-empty", "-qm", "unpublished"], in: f.work.appendingPathComponent("child"))
+        try await f.git(["commit", "-qam", "add child"], in: f.work)
+        try await f.git(["config", "push.recurseSubmodules", "check"], in: f.work)
+        try await f.fullRefresh()
+        await f.service.push()
+        #expect(f.service.lastError?.diagnosticText.contains("child") == true)
+        #expect(try await f.git(["rev-parse", "main"], in: server) == previous)
     }
 
     private func addRemote(_ name: String, to fixture: MergeTests.Fixture) async throws -> URL {

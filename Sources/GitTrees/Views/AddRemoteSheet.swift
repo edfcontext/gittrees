@@ -126,11 +126,10 @@ struct AddRemoteSheet: View {
     private func remoteRow(_ remote: Remote) -> some View {
         LabeledContent(remote.name) {
             HStack(spacing: 8) {
-                Text(remote.fetchURL ?? "No URL configured")
+                Text(remote.endpointSummary)
                     .font(GitTreesUI.monospaced)
                     .foregroundStyle(.secondary)
-                    .lineLimit(1)
-                    .truncationMode(.middle)
+                    .textSelection(.enabled)
                 Button("Edit…") { beginEditing(remote) }
                     .disabled(isAdding)
                     .popover(isPresented: editingBinding(for: remote), arrowEdge: .bottom) {

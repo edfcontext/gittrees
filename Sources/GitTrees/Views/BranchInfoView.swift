@@ -132,7 +132,7 @@ struct BranchInfoView: View {
                 ForEach(service.remotes) { remote in
                     InfoRow(
                         label: remote.name,
-                        value: remote.fetchURL ?? "No URL configured",
+                        value: remote.endpointSummary,
                         monospaced: true
                     )
                 }

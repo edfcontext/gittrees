@@ -6,7 +6,7 @@ public struct ForcePushPlan: Sendable {
     let sourceRef: String
     let sourceCommit: String
     let remote: String
-    let pushURL: String
+    public let pushURL: String
     let destinationRef: String
     public let expectedCommit: String
     public let expectedSubject: String
@@ -18,43 +18,32 @@ public struct ForcePushPlan: Sendable {
 
 extension GitClient {
     func forcePushPlan(worktree: URL, sourceRef: String, remote: String?) async throws -> ForcePushPlan {
-        guard sourceRef.hasPrefix(RefName.localPrefix) else { throw GitError.forcePushDestinationUnavailable }
-        let sourceName = sourceRef.dropFirst(RefName.localPrefix.count)
-        var arguments: [String] = []
-        if let remote { arguments += ["-c", "branch.\(sourceName).pushRemote=\(remote)"] }
-        let format = ["refname", "objectname", "push", "push:remotename", "push:remoteref",
-                      "upstream", "upstream:remoteref"].map { "%(\($0))" }.joined(separator: "%00")
-        let refs = try await run(arguments + ["for-each-ref", "--format=\(format)", sourceRef], in: worktree)
+        let target = try await pushDestination(worktree: worktree, sourceRef: sourceRef, remote: remote)
+        let remoteName = target.remote
+        let destinationRef = target.ref
+        let refs = try await run([
+            "for-each-ref", "--format=%(refname)%00%(objectname)%00%(upstream)%00%(upstream:remotename)%00%(upstream:remoteref)",
+            sourceRef
+        ], in: worktree)
         let fields = refs.stdoutText.split(separator: "\n")
             .map { $0.components(separatedBy: "\0") }
             .first { $0.first == sourceRef }
-        guard let fields, fields.count == 7, !fields[2].isEmpty, !fields[3].isEmpty,
-              remote == nil || fields[3] == remote else {
-            throw GitError.forcePushDestinationUnavailable
-        }
-        let remoteName = fields[3]
-        let trackingRef = fields[2]
-        let destinationRef: String
-        if !fields[4].isEmpty {
-            destinationRef = fields[4]
-        } else if trackingRef == fields[5] {
-            destinationRef = fields[6]
+        guard let fields, fields.count == 5 else { throw GitError.forcePushDestinationUnavailable }
+        let trackingRef: String
+        if fields[3] == remoteName && fields[4] == destinationRef {
+            trackingRef = fields[2]
         } else {
+            // Without a matching upstream only infer a lease from a standard fetch mapping.
             let prefix = "refs/remotes/\(remoteName)/"
+            let mapping = "refs/heads/*:\(prefix)*"
             let fetch = try await run(["config", "--get-all", "remote.\(remoteName).fetch"], in: worktree,
                                       acceptableExitCodes: [0, 1])
-            // Only infer the source from its name when the fetch mapping is the
-            // standard heads-to-remotes mapping and there are no competing mappings.
-            let mapping = "refs/heads/*:\(prefix)*"
-            guard trackingRef.hasPrefix(prefix), [mapping, "+" + mapping].contains(fetch.trimmedStdout) else {
+            guard [mapping, "+" + mapping].contains(fetch.trimmedStdout) else {
                 throw GitError.forcePushDestinationUnavailable
             }
-            destinationRef = RefName.localPrefix + trackingRef.dropFirst(prefix.count)
+            trackingRef = prefix + destinationRef.dropFirst(RefName.localPrefix.count)
         }
-        guard destinationRef.hasPrefix(RefName.localPrefix),
-              trackingRef.hasPrefix(RefName.remotePrefix) else {
-            throw GitError.forcePushDestinationUnavailable
-        }
+        guard trackingRef.hasPrefix(RefName.remotePrefix) else { throw GitError.forcePushDestinationUnavailable }
         let urls = try await pushURLs(remote: remoteName, in: worktree)
         let expected = try await run(
             ["rev-parse", "--verify", "--quiet", "\(trackingRef)^{commit}"],
@@ -79,15 +68,10 @@ extension GitClient {
             throw GitError.forcePushSelectionChanged
         }
         let result = try await run([
-            "push", "--no-follow-tags", "--recurse-submodules=no",
+            "push", "--no-follow-tags",
             "--force-with-lease=\(plan.destinationRef):\(plan.expectedCommit)",
             "--", plan.remote, "\(plan.sourceCommit):\(plan.destinationRef)"
         ], in: worktree)
         return result.stdoutText + result.stderrText
-    }
-
-    private func pushURLs(remote: String, in worktree: URL) async throws -> [String] {
-        try await run(["remote", "get-url", "--push", "--all", "--", remote], in: worktree)
-            .stdoutText.split(separator: "\n").map(String.init)
     }
 }

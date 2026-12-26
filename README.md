@@ -41,7 +41,7 @@ Intelligence. To exercise live on-device suggestions on three synthetic diffs, r
 
 ## Help, acknowledgements and security scanning
 
-Version **1.6.4 (build 15)** includes **Help → GitTrees Help**, **Help → Acknowledgements**,
+Version **1.6.5 (build 16)** includes **Help → GitTrees Help**, **Help → Acknowledgements**,
 and the selectable branch history graph.
 GitTrees bundles no third-party code, models or Swift package dependencies; the
 acknowledgements identify optional external tools used from the local environment.
@@ -205,7 +205,7 @@ environment overrides still take precedence. Git LFS must be installed separatel
   window becomes key (returning from an IDE) as well as after GitTrees operations and
   ⌘R.
 - **Remotes** — add a remote, and fetch, pull and push against a chosen one, with
-  `--set-upstream` offered for a branch that has never been pushed. Git's stdout and
+  tracking set on Push when the branch has no upstream. Git's stdout and
   stderr are shown verbatim.
 - **Stash recovery** — Apply and **Stash, Pull & Re-apply** keep the original stash
   whenever restoration is incomplete, including untracked-file collisions and pull
@@ -309,15 +309,17 @@ which otherwise left Push with nowhere to go.
 A picker appears beside Fetch/Pull/Push once a repository has more than one remote, and
 the choice is remembered per repository.
 
-- **Automatic** (the default) is Git's own behaviour: `git fetch --all`, and bare
-  `git pull` / `git push` that follow each branch's tracking configuration.
-- **Naming a remote** passes it explicitly — `git fetch <remote>`, `git pull <remote>`,
-  `git push <remote>` — and is the remote a new branch is published to.
+- **Automatic** fetches all remotes. Pull uses the configured upstream. Push checks
+  `branch.<name>.pushRemote`, then `remote.pushDefault`, then the branch remote,
+  then the only remote or `origin`. With multiple remotes and no default, pick one.
+- **Naming a remote** overrides the remote for all three commands. Pull and Push
+  use the configured upstream branch on its own remote and the local branch name
+  on a different remote. Switching remotes leaves existing tracking intact.
 
-Publishing a branch resolves its remote in order: the explicit choice, then the remote
-the branch already tracks, then `origin`, then the only remote there is. If a repository
-has no remotes at all, publishing is refused with an explanation rather than failing
-against a remote that does not exist.
+Push and Force Push target one explicit branch even with custom push refspecs.
+The Repository tab and Add Remote sheet show the fetch URL and all effective push
+URLs. Ordinary Push sends to every configured push URL. Force Push requires one
+push URL and a fetched commit to review for its lease.
 
 ### Commit identity
 

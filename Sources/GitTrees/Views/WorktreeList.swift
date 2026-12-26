@@ -163,7 +163,7 @@ struct WorktreeContextMenu: View {
             .disabled(!worktree.isWorkingCopyAvailable)
         Button("Pull") { run { await service.pull() } }
             .disabled(!worktree.isWorkingCopyAvailable)
-        Button("Push") { run { await service.push(setUpstream: service.selectedBranchNeedsUpstream) } }
+        Button("Push") { run { await service.push() } }
             .disabled(!worktree.isWorkingCopyAvailable)
         Button("Change Upstream…") { commands.changeUpstreamWorktree = worktree }
             .disabled(!service.canChangeUpstream(in: worktree))

@@ -109,7 +109,7 @@ public enum GitError: Error, LocalizedError, Sendable {
         case .operationInProgress(let path):
             return "Another operation is already running in \(path)."
         case .branchIntegrationSelectionChanged:
-            return "The checked-out branch or the selected base’s upstream has changed. Reopen Merge / Rebase and review the branches."
+            return "The checked-out branch or the selected base’s upstream has changed. Refresh and review the branches before trying again."
         case .worktreeCheckoutIncomplete(let path, let reason, let cleanup):
             return "Could not finish checking out the branch at \(path). Review that location before retrying.\n\n\(reason)\n\nCleanup failed: \(cleanup)"
         case .conflictSelectionChanged(let path):
@@ -131,7 +131,7 @@ public enum GitError: Error, LocalizedError, Sendable {
         case .pushSelectionChanged:
             return "The checked-out branch has changed. Refresh Changes and review the branch before pushing."
         case .pushUpstreamUnavailable:
-            return "Push requires a single upstream branch on the destination remote. Review the branch’s upstream configuration."
+            return "GitTrees requires a single upstream branch with a configured remote. Review the branch’s upstream configuration."
         case .forcePushDestinationUnavailable:
             return "Force push requires one configured push destination and a fetched remote branch to review."
         case .forcePushSelectionChanged:

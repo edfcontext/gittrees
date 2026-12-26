@@ -563,7 +563,7 @@ private struct GitTreesCommands: Commands {
             }
             .disabled(hasNoWorktree)
             Button("Push") {
-                Task { await service?.push(setUpstream: service?.selectedBranchNeedsUpstream ?? false) }
+                Task { await service?.push() }
             }
             .keyboardShortcut("u", modifiers: [.command, .shift])
             .disabled(hasNoWorktree)

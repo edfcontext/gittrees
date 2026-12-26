@@ -1071,23 +1071,22 @@ public final class GitClient: Sendable {
         }
     }
 
-    /// `git pull [<strategy>] [<remote> [<branch>]]`.
-    ///
-    /// Naming a `branch` (with a `remote`) pulls a specific remote branch without relying
-    /// on tracking configuration — the path taken for a branch that has no upstream yet.
-    public func pull(
-        worktree: URL,
-        remote: String? = nil,
-        branch: String? = nil,
-        strategy: PullStrategy = .merge
-    ) async throws -> String {
-        // Keep other local branches fixed, as in an explicit rebase.
-        var arguments = strategy == .rebase ? ["-c", "rebase.updateRefs=false"] : []
-        arguments.append(contentsOf: ["pull", strategy.flag])
-        if let remote, !remote.isEmpty {
-            arguments.append(remote)
-            if let branch, !branch.isEmpty { arguments.append(branch) }
+    struct PullPlan: Sendable {
+        let currentRef: String
+        let remote: String
+        let sourceRef: String
+        let setUpstreamTo: String?
+    }
+
+    func pull(worktree: URL, plan: PullPlan, strategy: PullStrategy) async throws -> String {
+        if let upstream = plan.setUpstreamTo {
+            try await requireCurrentBranch(plan.currentRef, in: worktree)
+            let branch = String(plan.currentRef.dropFirst(RefName.localPrefix.count))
+            try await setUpstream(worktree: worktree, branch: branch, to: upstream)
         }
+        var arguments = strategy == .rebase ? ["-c", "rebase.updateRefs=false"] : []
+        arguments += ["pull", strategy.flag, "--", plan.remote, plan.sourceRef]
+        try await requireCurrentBranch(plan.currentRef, in: worktree)
         let result = try await run(arguments, in: worktree)
         return result.stdoutText + result.stderrText
     }
@@ -1123,7 +1122,7 @@ public final class GitClient: Sendable {
         return result.stdoutText + result.stderrText
     }
 
-    private func requireCurrentBranch(_ ref: String, in worktree: URL) async throws {
+    func requireCurrentBranch(_ ref: String, in worktree: URL) async throws {
         let head = try await run(["symbolic-ref", "--quiet", "HEAD"], in: worktree,
                                  acceptableExitCodes: [0, 1]).trimmedStdout
         guard head == ref else { throw GitError.branchIntegrationSelectionChanged }
@@ -1151,20 +1150,41 @@ public final class GitClient: Sendable {
         return fetch.stdoutText + fetch.stderrText + output
     }
 
-    /// `git branch --set-upstream-to=<ref>` for the branch checked out in `worktree`, so
-    /// later bare pulls and pushes track it.
-    public func setUpstream(worktree: URL, to ref: String) async throws {
-        _ = try await run(["branch", "--set-upstream-to=\(ref)"], in: worktree)
-    }
-
     /// Names the local branch explicitly so a checkout change cannot redirect the update.
     func setUpstream(worktree: URL, branch: String, to ref: String?) async throws {
         let option = ref.map { "--set-upstream-to=\($0)" } ?? "--unset-upstream"
         _ = try await run(["branch", option, "--", branch], in: worktree)
     }
 
-    /// Pushes one branch. Publication requires a named remote and sets tracking
-    /// to the same branch name on that remote.
+    // A narrow fetch refspec can leave %(upstream) empty even with valid tracking.
+    func trackingConfiguration(branch: String, in worktree: URL) async throws -> (remote: String?, ref: String?) {
+        let remote = try await configValues("branch.\(branch).remote", in: worktree).last
+        let merges = try await configValues("branch.\(branch).merge", in: worktree)
+        guard merges.isEmpty || (merges.count == 1 && merges[0].hasPrefix(RefName.localPrefix)
+                                && remote != nil) else { throw GitError.pushUpstreamUnavailable }
+        return (remote, merges.first)
+    }
+
+    struct PushDestination {
+        let remote: String
+        let ref: String
+        let hasUpstream: Bool
+    }
+
+    func pushDestination(worktree: URL, sourceRef: String, remote: String?) async throws -> PushDestination {
+        guard sourceRef.hasPrefix(RefName.localPrefix) else { throw GitError.pushRequiresBranch }
+        let branch = String(sourceRef.dropFirst(RefName.localPrefix.count))
+        let tracking = try await trackingConfiguration(branch: branch, in: worktree)
+        let name: String
+        if let remote, !remote.isEmpty {
+            name = remote
+        } else {
+            name = try await defaultPushRemote(worktree: worktree, branch: branch, trackingRemote: tracking.remote)
+        }
+        let ref = name == tracking.remote ? tracking.ref ?? sourceRef : sourceRef
+        return PushDestination(remote: name, ref: ref, hasUpstream: tracking.ref != nil)
+    }
+
     public func push(
         worktree: URL,
         remote: String? = nil,
@@ -1172,59 +1192,28 @@ public final class GitClient: Sendable {
         expectedBranchRef: String? = nil
     ) async throws -> String {
         let head = try await run(["symbolic-ref", "--quiet", "HEAD"], in: worktree, acceptableExitCodes: [0, 1])
-        let sourceRef = String(head.stdoutText.dropLast())
-        guard sourceRef.hasPrefix(RefName.localPrefix) else { throw GitError.pushRequiresBranch }
+        let sourceRef = head.trimmedStdout
         guard expectedBranchRef == nil || expectedBranchRef == sourceRef else { throw GitError.pushSelectionChanged }
-
-        let selectedRemote = remote.flatMap { $0.isEmpty ? nil : $0 }
-        let destinationRemote: String
-        var destinationRef = sourceRef
-        var arguments = ["push", "--no-follow-tags", "--recurse-submodules=no"]
-        if setUpstream {
-            guard let selectedRemote else {
-                throw GitError.unexpectedOutput(
-                    reason: "publishing a branch needs a remote to push it to",
-                    arguments: ["push"]
-                )
-            }
-            destinationRemote = selectedRemote
-            arguments.append("--set-upstream")
-        } else {
-            let branch = String(sourceRef.dropFirst(RefName.localPrefix.count))
-            let trackingRemote = try await pushConfigValues("branch.\(branch).remote", in: worktree).last
-            if let selectedRemote {
-                destinationRemote = selectedRemote
-            } else {
-                destinationRemote = try await defaultPushRemote(
-                    worktree: worktree, branch: branch, trackingRemote: trackingRemote
-                )
-            }
-            if destinationRemote == trackingRemote {
-                // Read the server-side ref directly, even if it has no local fetch mapping.
-                let upstreams = try await pushConfigValues("branch.\(branch).merge", in: worktree)
-                if let upstream = upstreams.first {
-                    guard upstreams.count == 1, upstream.hasPrefix(RefName.localPrefix) else {
-                        throw GitError.pushUpstreamUnavailable
-                    }
-                    destinationRef = upstream
-                }
-            }
-        }
-        // A fully qualified source and destination bypass push.default and remote push refspecs.
-        arguments += ["--", destinationRemote, "\(sourceRef):\(destinationRef)"]
+        let target = try await pushDestination(worktree: worktree, sourceRef: sourceRef, remote: remote)
+        var arguments = ["push", "--no-follow-tags"]
+        if setUpstream && !target.hasUpstream { arguments.append("--set-upstream") }
+        arguments += ["--", target.remote, "\(sourceRef):\(target.ref)"]
         let result = try await run(arguments, in: worktree)
         return result.stdoutText + result.stderrText
     }
 
     private func defaultPushRemote(worktree: URL, branch: String, trackingRemote: String?) async throws -> String {
-        if let remote = try await pushConfigValues("branch.\(branch).pushRemote", in: worktree).last { return remote }
-        if let remote = try await pushConfigValues("remote.pushDefault", in: worktree).last { return remote }
+        if let remote = try await configValues("branch.\(branch).pushRemote", in: worktree).last { return remote }
+        if let remote = try await configValues("remote.pushDefault", in: worktree).last { return remote }
         if let trackingRemote { return trackingRemote }
         let names = try await remoteNames(repository: worktree)
+        guard names.count == 1 || names.contains("origin") else {
+            throw GitError.unexpectedOutput(reason: "Select a remote before pushing.", arguments: ["push"])
+        }
         return names.count == 1 ? names[0] : "origin"
     }
 
-    private func pushConfigValues(_ key: String, in worktree: URL) async throws -> [String] {
+    private func configValues(_ key: String, in worktree: URL) async throws -> [String] {
         let result = try await run(["config", "--null", "--get-all", key], in: worktree, acceptableExitCodes: [0, 1])
         return Array(result.stdoutText.components(separatedBy: "\0").dropLast())
     }
@@ -1238,7 +1227,12 @@ public final class GitClient: Sendable {
             .filter { !$0.isEmpty }
     }
 
-    /// Remotes with their fetch URLs, for display on the Repository tab and the remote picker.
+    func pushURLs(remote: String, in worktree: URL) async throws -> [String] {
+        try await run(["remote", "get-url", "--push", "--all", "--", remote], in: worktree)
+            .stdoutText.split(separator: "\n").map(String.init)
+    }
+
+    /// Remotes with their effective fetch and push URLs, for display on the Repository tab and the remote picker.
     public func remotes(repository: URL) async throws -> [Remote] {
         let names = try await remoteNames(repository: repository)
         guard !names.isEmpty else { return [] }
@@ -1248,12 +1242,13 @@ public final class GitClient: Sendable {
                 group.addTask { [self] in
                     // A remote can exist with no URL configured; that is not an error.
                     let result = try await run(
-                        ["remote", "get-url", name],
+                        ["remote", "get-url", "--", name],
                         in: repository,
                         acceptableExitCodes: [0, 2, 128]
                     )
                     let url = result.exitCode == 0 ? result.trimmedStdout : ""
-                    return (index, Remote(name: name, fetchURL: url.isEmpty ? nil : url))
+                    let endpoints = result.exitCode == 0 ? try await pushURLs(remote: name, in: repository) : []
+                    return (index, Remote(name: name, fetchURL: url.isEmpty ? nil : url, pushURLs: endpoints))
                 }
             }
             var collected: [(Int, Remote)] = []

@@ -371,8 +371,13 @@ struct WorktreeHeaderBar: View {
             .disabled(!worktree.isWorkingCopyAvailable)
             .help("Pull (merge) with ⇧⌘P. Diverged branches merge by default; the menu offers rebase or fast-forward-only.")
             Menu("Push") {
-                Button(service.selectedBranchNeedsUpstream ? "Push (Set Upstream)" : "Push") {
-                    Task { await service.push(setUpstream: service.selectedBranchNeedsUpstream) }
+                Button("Push") {
+                    Task { await service.push() }
+                }
+                ForEach(service.remotes.filter { service.selectedRemote == nil || service.selectedRemote == $0.name }) { remote in
+                    if remote.hasSeparatePushURLs {
+                        Text("\(remote.name)\n\(remote.endpointSummary)")
+                    }
                 }
                 Divider()
                 Button("Force Push (With Lease)…") {
@@ -386,7 +391,7 @@ struct WorktreeHeaderBar: View {
                 .disabled(preparingForcePush || worktree.isDetached || service.activeOperation != nil)
                 .help("Review the exact remote commit that the force push will replace.")
             } primaryAction: {
-                Task { await service.push(setUpstream: service.selectedBranchNeedsUpstream) }
+                Task { await service.push() }
             }
             .menuStyle(.button)
             .fixedSize()
@@ -403,7 +408,7 @@ struct WorktreeHeaderBar: View {
                 }
                 Button("Cancel", role: .cancel) {}
             } message: { plan in
-                Text("This replaces the remote branch only if it still points to \(plan.expectedCommit.prefix(12)) “\(plan.expectedSubject)”. Review that commit before overwriting the branch.")
+                Text("Push to \(plan.pushURL)\n\nThis replaces the remote branch only if it still points to \(plan.expectedCommit.prefix(12)) “\(plan.expectedSubject)”. Review that commit before overwriting the branch.")
             }
 
             Button("Merge / Rebase…") {
@@ -469,7 +474,7 @@ struct WorktreeHeaderBar: View {
         }
         .menuStyle(.borderlessButton)
         .fixedSize()
-        .help("Which remote Fetch, Pull and Push use. Automatic fetches every remote and lets pull and push follow the branch's own tracking configuration.")
+        .help("Which remote Fetch, Pull and Push use. Automatic fetches all remotes and uses Git’s configured upstream and push remote.")
     }
 
     private var remoteBinding: Binding<String?> {
@@ -495,11 +500,7 @@ struct WorktreeHeaderBar: View {
         guard let branch = worktree.branchName else {
             return "Check out a branch before pushing."
         }
-        guard service.selectedBranchNeedsUpstream else {
-            return service.selectedRemote.map { "Push \(branch) to \($0) (⇧⌘U)" } ?? "Push \(branch) (⇧⌘U)"
-        }
-        let remote = service.remoteForPublishing ?? "<remote>"
-        return "Publish \(branch) to \(remote) and set its upstream."
+        return service.selectedRemote.map { "Push \(branch) to \($0) (⇧⌘U)" } ?? "Push \(branch) (⇧⌘U)"
     }
 
     private var mergeHelp: String {

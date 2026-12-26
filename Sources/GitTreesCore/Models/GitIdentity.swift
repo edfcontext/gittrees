@@ -76,7 +76,21 @@ public struct Remote: Identifiable, Hashable, Sendable {
     /// The URL `git fetch <name>` would use, when Git could report one.
     public var fetchURL: String?
 
-    public init(name: String, fetchURL: String? = nil) {
+    /// All destinations reported by Git after applying URL rewrites.
+    public var pushURLs: [String]
+
+    public var hasSeparatePushURLs: Bool {
+        !pushURLs.isEmpty && (pushURLs.count > 1 || pushURLs.first != fetchURL)
+    }
+
+    public var endpointSummary: String {
+        let fetch = fetchURL ?? "No URL configured"
+        if pushURLs == [fetch] { return "Fetch and push  \(fetch)" }
+        return (["Fetch  \(fetch)"] + pushURLs.map { "Push  \($0)" }).joined(separator: "\n")
+    }
+
+    public init(name: String, fetchURL: String? = nil, pushURLs: [String] = []) {
+        self.pushURLs = pushURLs
         self.name = name
         self.fetchURL = fetchURL
     }

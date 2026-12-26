@@ -240,21 +240,6 @@ public final class RepositoryService {
         }
     }
 
-    /// The remote to publish a new branch to.
-    ///
-    /// Prefers an explicit choice, then the remote the branch already tracks, then
-    /// `origin`, then whatever single remote exists.
-    public var remoteForPublishing: String? {
-        if let selectedRemote { return selectedRemote }
-        if let worktree = selectedWorktree,
-           let upstream = branch(for: worktree)?.upstreamName,
-           let remote = remotes.first(where: { upstream.hasPrefix($0.name + "/") }) {
-            return remote.name
-        }
-        if remotes.contains(where: { $0.name == "origin" }) { return "origin" }
-        return remotes.first?.name
-    }
-
     public var selectedWorktree: Worktree? {
         guard let selectedWorktreePath else { return nil }
         return worktrees.first { $0.id == selectedWorktreePath }
@@ -1987,31 +1972,8 @@ public final class RepositoryService {
         }
     }
 
-    /// How the selected worktree should pull: which remote/branch to name, and whether to
-    /// set an upstream first. Sendable so it can cross into the off-main operation body.
-    private struct PullPlan: Sendable {
-        var remote: String?
-        var branch: String?
-        /// A ref to set as the branch's upstream before pulling, for a branch that has none.
-        var setUpstreamTo: String?
-    }
-
-    /// Works out how to pull the selected worktree, or sets `lastError` and returns nil
-    /// explaining why it cannot.
-    ///
-    /// A branch with an upstream pulls normally. A branch without one, whose name matches
-    /// a branch on the resolved remote, gets that ref set as its upstream and then pulls —
-    /// turning the two-step "set upstream, then pull" into one action. A branch with no
-    /// upstream and no matching remote branch has nothing to pull from, and says so
-    /// instead of letting Git emit its raw "no tracking information" error.
-    private func pullPlan() -> PullPlan? {
-        guard let worktree = selectedWorktree else {
-            lastError = PresentableError(title: "Pull Failed", message: "No worktree is selected.")
-            return nil
-        }
-        if !selectedBranchNeedsUpstream {
-            return PullPlan(remote: selectedRemote, branch: nil, setUpstreamTo: nil)
-        }
+    private func pullPlan(for worktree: Worktree) async -> GitClient.PullPlan? {
+        let preferred = selectedRemote
         guard let branchName = worktree.branchName else {
             lastError = PresentableError(
                 title: "Pull Failed",
@@ -2019,7 +1981,22 @@ public final class RepositoryService {
             )
             return nil
         }
-        guard let remote = remoteForPublishing else {
+        guard let current = worktree.branchRef else { return nil }
+        let tracking: (remote: String?, ref: String?)
+        do {
+            tracking = try await client.trackingConfiguration(branch: branchName, in: worktree.path)
+        } catch {
+            lastError = PresentableError(title: "Pull Failed", error: error)
+            return nil
+        }
+        guard selectedWorktree == worktree, preferred == selectedRemote else { return nil }
+        if let upstream = tracking.ref, let trackedRemote = tracking.remote {
+            let remote = preferred ?? trackedRemote
+            return .init(currentRef: current, remote: remote,
+                         sourceRef: remote == trackedRemote ? upstream : current, setUpstreamTo: nil)
+        }
+        let fallback = remotes.first(where: { $0.name == "origin" }) ?? remotes.first
+        guard let remote = preferred ?? tracking.remote ?? fallback?.name else {
             lastError = PresentableError(
                 title: "Pull Failed",
                 message: "\(branchName) has no upstream and the repository has no remotes to pull from.",
@@ -2036,22 +2013,13 @@ public final class RepositoryService {
             )
             return nil
         }
-        // Set the upstream, then pull through tracking — future pulls need no remote named.
-        return PullPlan(remote: nil, branch: nil, setUpstreamTo: match.refName)
+        return .init(currentRef: current, remote: remote, sourceRef: current, setUpstreamTo: match.refName)
     }
 
     public func pull(strategy: GitClient.PullStrategy = .merge) async {
-        guard let plan = pullPlan() else { return }
+        guard let worktree = selectedWorktree, let plan = await pullPlan(for: worktree) else { return }
         await runRemoteOperation(label: "Pulling…", title: "Pull Failed") { [client] worktree in
-            if let ref = plan.setUpstreamTo {
-                try await client.setUpstream(worktree: worktree.path, to: ref)
-            }
-            return try await client.pull(
-                worktree: worktree.path,
-                remote: plan.remote,
-                branch: plan.branch,
-                strategy: strategy
-            )
+            try await client.pull(worktree: worktree.path, plan: plan, strategy: strategy)
         }
     }
 
@@ -2154,7 +2122,7 @@ public final class RepositoryService {
         // Resolve the pull the same way a plain Pull does — upstream handling and the
         // reconcile strategy included — before touching the stash, so a branch that can't
         // be pulled fails cleanly with nothing stashed.
-        guard let plan = pullPlan() else { return }
+        guard let plan = await pullPlan(for: worktree) else { return }
         guard claim(worktree) else {
             lastError = PresentableError(
                 title: "Operation In Progress",
@@ -2171,17 +2139,10 @@ public final class RepositoryService {
             let path = worktree.path
 
             func pull() async throws -> String {
-                if let ref = plan.setUpstreamTo {
-                    try await client.setUpstream(worktree: path, to: ref)
-                }
-                return try await client.pull(
-                    worktree: path,
-                    remote: plan.remote,
-                    branch: plan.branch,
-                    strategy: strategy
-                )
+                try await client.pull(worktree: path, plan: plan, strategy: strategy)
             }
 
+            try await client.requireCurrentBranch(plan.currentRef, in: path)
             guard let stash = try await client.stashPushForTransfer(
                 worktree: path,
                 message: "GitTrees: stash & apply"
@@ -2200,6 +2161,7 @@ public final class RepositoryService {
                 // stash and name it. Either way nothing is lost.
                 if (try? await client.statusSummary(worktree: path).isClean) == true {
                     do {
+                        try await client.requireCurrentBranch(plan.currentRef, in: path)
                         try await client.stashApply(worktree: path, stash: stash, restoringIndex: false)
                     } catch {
                         let issue = Self.stashRecoveryError(
@@ -2230,6 +2192,7 @@ public final class RepositoryService {
             }
 
             do {
+                try await client.requireCurrentBranch(plan.currentRef, in: path)
                 try await client.stashApply(worktree: path, stash: stash, restoringIndex: false)
             } catch {
                 // Untracked-file collisions may leave no unmerged index entries at all,
@@ -2488,18 +2451,8 @@ public final class RepositoryService {
     }
 
     /// Pushes, publishing the branch when it has no upstream yet.
-    public func push(setUpstream: Bool = false) async {
-        // Publishing needs a named remote. Ordinary Push resolves Git's configured
-        // push remote when the user has no preferred remote.
-        let remote = setUpstream ? remoteForPublishing : selectedRemote
-        if setUpstream && remote == nil {
-            lastError = PresentableError(
-                title: "Push Failed",
-                message: "This branch has no upstream and the repository has no remotes to publish it to.",
-                detail: "Add a remote with git remote add, then push again."
-            )
-            return
-        }
+    public func push(setUpstream: Bool = true) async {
+        let remote = selectedRemote
         await runRemoteOperation(
             label: "Pushing…",
             title: "Push Failed"
@@ -2534,8 +2487,7 @@ public final class RepositoryService {
         }
     }
 
-    /// True when the selected worktree's branch has never been pushed, so Push needs
-    /// `--set-upstream`.
+    /// Snapshot of local tracking visibility. Operations resolve live configuration.
     public var selectedBranchNeedsUpstream: Bool {
         guard let worktree = selectedWorktree, let branch = branch(for: worktree) else { return false }
         return !branch.hasUpstream

@@ -614,6 +614,62 @@ struct StashPullTests {
         #expect(remoteHead == head)
     }
 
+    @Test("pull uses the configured server ref even when the fetch mapping excludes it")
+    func narrowFetchPull() async throws {
+        let f = try await Fixture()
+        defer { f.cleanUp() }
+        try await f.pushRemoteChange(line3: "published change")
+        try await f.git(["branch", "published", "main"], in: f.remote)
+        try await f.git(["config", "branch.main.merge", "refs/heads/published"], in: f.work)
+        try await f.git(["config", "remote.origin.fetch", "+refs/heads/main:refs/remotes/origin/main"], in: f.work)
+        try await f.fullRefresh()
+        await f.service.pull()
+        #expect(f.service.lastError == nil)
+        #expect(try f.fileContents().contains("published change"))
+        #expect(try await f.git(["config", "branch.main.merge"], in: f.work) == "refs/heads/published")
+    }
+
+    @Test("pull names the preferred remote branch and preserves tracking", arguments: [false, true])
+    func preferredRemote(stash: Bool) async throws {
+        let f = try await Fixture()
+        defer { f.cleanUp() }
+        try await f.git(["remote", "add", "other", f.remote.path], in: f.work)
+        try await f.pushRemoteChange(line3: "incoming")
+        try await f.fullRefresh()
+        f.service.selectedRemote = "other"
+        if stash {
+            try f.localEdit(line1: "mine")
+            await f.service.stashPullAndReapply()
+        } else {
+            await f.service.pull()
+        }
+        #expect(f.service.lastError == nil)
+        #expect(try f.fileContents().contains("incoming"))
+        #expect(try await f.upstream() == "origin/main")
+        #expect(try await f.stashCount() == 0)
+    }
+
+    @Test("a stale checkout cannot redirect a pull or stash", arguments: [false, true])
+    func staleCheckout(stash: Bool) async throws {
+        let f = try await Fixture()
+        defer { f.cleanUp() }
+        try await f.pushRemoteChange(line3: "incoming")
+        try await f.fullRefresh()
+        let before = try await f.git(["rev-parse", "HEAD"], in: f.work)
+        try await f.git(["switch", "-c", "another"], in: f.work)
+        try await f.git(["branch", "--set-upstream-to=origin/main"], in: f.work)
+        if stash {
+            try f.localEdit(line1: "mine")
+            await f.service.stashPullAndReapply()
+            #expect(try f.fileContents().contains("mine"))
+        } else {
+            await f.service.pull()
+        }
+        #expect(f.service.lastError != nil)
+        #expect(try await f.git(["rev-parse", "HEAD"], in: f.work) == before)
+        #expect(try await f.stashCount() == 0)
+    }
+
     @Test("pulling a branch with no upstream sets tracking to the matching remote branch")
     func pullSetsUpstreamWhenMissing() async throws {
         let fixture = try await Fixture()
