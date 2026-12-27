@@ -179,8 +179,11 @@ struct MergeTests {
         try await fixture.branchChangingFile("feature", contents: "line1\nline2\nFEATURE-3\n")
         try await fixture.commitHere(contents: "line1\nline2\nMAIN-3\n")
         let feature = try #require(fixture.branch(named: "feature"))
+        var dashboardInvalidations = 0
+        fixture.service.onDashboardRepositoryChange = { dashboardInvalidations += 1 }
 
         await fixture.service.merge(feature)
+        #expect(dashboardInvalidations == 1)
         try await fixture.waitUntil { !fixture.service.status.conflicts.isEmpty }
 
         // The point of the feature: the conflict is a list of files, not just an error.

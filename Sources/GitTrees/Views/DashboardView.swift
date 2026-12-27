@@ -9,14 +9,54 @@ final class DashboardState {
 
     private(set) var snapshot: Snapshot?
     private(set) var isScanning = false
+    private(set) var scanError: String?
+    @ObservationIgnored private var paths: Set<URL> = []
+    @ObservationIgnored private var needsScan = true
+    @ObservationIgnored private var scanTask: Task<Void, Never>?
 
-    func load(refresh: Bool = false, scan: @escaping () async throws -> Snapshot) {
-        guard !isScanning, refresh || snapshot == nil else { return }
+    func updatePaths(_ paths: Set<URL>) {
+        guard self.paths != paths else { return }
+        self.paths = paths
+        invalidate()
+    }
+
+    func invalidate() {
+        needsScan = true
+    }
+
+    @discardableResult
+    func loadIfNeeded(
+        whileVisible isVisible: @escaping () -> Bool,
+        scan: @escaping (Set<URL>) async throws -> Snapshot
+    ) -> Task<Void, Never>? {
+        if let scanTask { return scanTask }
+        guard needsScan, isVisible() else { return nil }
         isScanning = true
-        Task {
-            defer { isScanning = false }
-            if let result = try? await scan() { snapshot = result }
+        let task = Task {
+            defer {
+                isScanning = false
+                scanTask = nil
+            }
+            while needsScan, isVisible() {
+                needsScan = false
+                do {
+                    let result = try await scan(paths)
+                    // A change during this scan may have arrived after Git read the affected repository.
+                    if !needsScan {
+                        snapshot = result
+                        scanError = nil
+                    }
+                } catch {
+                    if !needsScan {
+                        scanError = error.localizedDescription
+                        needsScan = true
+                        break
+                    }
+                }
+            }
         }
+        scanTask = task
+        return task
     }
 }
 
@@ -55,7 +95,6 @@ struct DashboardPicker: NSViewRepresentable {
 }
 
 struct DashboardView: View {
-    @Environment(PreferencesService.self) private var preferences
     @Environment(AppSession.self) private var session
     @Environment(\.openWindow) private var openWindow
 
@@ -87,6 +126,11 @@ struct DashboardView: View {
                     $0.unmerged.joined(separator: ", ")
                 }
                 .help("Linked worktrees with commits outside the main checkout’s HEAD.")
+                if let error = session.dashboard.scanError {
+                    Text("Dashboard refresh failed: \(error)")
+                        .foregroundStyle(.secondary)
+                        .textSelection(.enabled)
+                }
                 if !problems.isEmpty {
                     DisclosureGroup("Incomplete scan (\(problems.count))") {
                         Text(problems.joined(separator: "\n")).textSelection(.enabled)
@@ -99,20 +143,21 @@ struct DashboardView: View {
             .frame(maxWidth: .infinity)
         }
         .background(Color(nsColor: .windowBackgroundColor))
-        .task { session.loadDashboard(preferences: preferences) }
+        .onChange(of: session.dashboardRepositoryPaths, initial: true) {
+            session.loadDashboard()
+        }
         .toolbar {
             ToolbarItem(placement: .principal) {
                 DashboardPicker(isDashboard: true) { showRepositoryTab() }
             }
             ToolbarItem {
                 Button {
-                    session.loadDashboard(preferences: preferences, refresh: true)
+                    session.loadDashboard(refresh: true)
                 } label: {
                     Label("Refresh", systemImage: "arrow.clockwise")
                 }
                 .help("Refresh (⌘R)")
                 .keyboardShortcut("r", modifiers: .command)
-                .disabled(loading)
             }
         }
     }
@@ -134,7 +179,9 @@ struct DashboardView: View {
             }
             Divider()
             if rows.isEmpty {
-                Text(Self.emptyMessage(empty, loading: session.dashboard.snapshot == nil, hasIssues: !problems.isEmpty))
+                let failed = session.dashboard.scanError != nil
+                Text(Self.emptyMessage(empty, loading: session.dashboard.snapshot == nil && !failed,
+                                       hasIssues: failed || !problems.isEmpty))
                     .foregroundStyle(.secondary)
             }
             ForEach(rows) { repo in

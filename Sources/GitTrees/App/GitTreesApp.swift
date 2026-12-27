@@ -19,6 +19,7 @@ final class AppSession {
     /// Empty service used by Settings when no repository window is key.
     let inactiveService: RepositoryService
     let dashboard = DashboardState()
+    private let preferences: PreferencesService
     // A tab value restored from an earlier launch belongs to the repository restore flow.
     let dashboardTab = DashboardTab(sessionID: UUID())
     private(set) weak var dashboardWindow: NSWindow?
@@ -57,6 +58,7 @@ final class AppSession {
     }
 
     init(preferences: PreferencesService) {
+        self.preferences = preferences
         self.inactiveService = RepositoryService(preferences: preferences)
         AppSession.current = self
     }
@@ -108,6 +110,7 @@ final class AppSession {
             self.openLaunchRestoreWindow = nil
             let openCount = Set(openRepositoryServices.compactMap { $0.repository?.id }).count
             Self.startupLog.notice("Launch restore finished in \(self.launchElapsedMilliseconds, privacy: .public) ms, open repositories: \(openCount, privacy: .public)")
+            loadDashboard()
         }
     }
 
@@ -119,7 +122,12 @@ final class AppSession {
     func registerWindow(_ service: RepositoryService) {
         let id = ObjectIdentifier(service)
         liveWindowIDs.insert(id)
-        if liveServices[id] == nil { liveServices[id] = WeakRepositoryService(service) }
+        if liveServices[id] == nil {
+            liveServices[id] = WeakRepositoryService(service)
+            service.onDashboardRepositoryChange = { [weak self] in
+                self?.loadDashboard(refresh: true)
+            }
+        }
     }
 
     func attachRepositoryWindow(_ window: NSWindow, to service: RepositoryService) {
@@ -169,15 +177,24 @@ final class AppSession {
             host.addTabbedWindow(window, ordered: .above)
         }
         selectTab(window)
+        loadDashboard()
     }
 
     func dashboardDidClose() {
         dashboardWindow = nil
         dashboardHasFocus = false
+        dashboard.invalidate()
     }
 
     func dashboardFocusChanged(_ window: NSWindow) {
-        dashboardHasFocus = window.isKeyWindow
+        let isKey = window.isKeyWindow
+        guard dashboardHasFocus != isKey else { return }
+        dashboardHasFocus = isKey
+        if isKey {
+            loadDashboard()
+        } else {
+            dashboard.invalidate()
+        }
     }
 
     func showRepositoryTab(openWindow: () -> Void) {
@@ -211,11 +228,24 @@ final class AppSession {
         if !window.isKeyWindow { window.makeKeyAndOrderFront(nil) }
     }
 
-    func loadDashboard(preferences: PreferencesService, refresh: Bool = false) {
-        dashboard.load(refresh: refresh) {
-            let paths = preferences.recentRepositories.map(\.path)
-                + self.openRepositoryServices.compactMap { $0.repository?.mainWorktreePath }
-            let unique = Set(paths.map { $0.standardizedFileURL.resolvingSymlinksInPath() })
+    var dashboardRepositoryPaths: Set<URL> {
+        let paths = preferences.recentRepositories.map(\.path)
+            + openRepositoryServices.compactMap { $0.repository?.mainWorktreePath }
+        return Set(paths.map(\.standardizedFileURL))
+    }
+
+    private var canScanDashboard: Bool {
+        guard openLaunchRestoreWindow == nil, NSApp?.isActive == true,
+              let window = dashboardWindow, window.isVisible, !window.isMiniaturized else { return false }
+        return (window.tabGroup?.selectedWindow ?? window) === window
+    }
+
+    func loadDashboard(refresh: Bool = false) {
+        if refresh { dashboard.invalidate() }
+        guard dashboardWindow != nil else { return }
+        dashboard.updatePaths(dashboardRepositoryPaths)
+        dashboard.loadIfNeeded(whileVisible: { [weak self] in self?.canScanDashboard == true }) { [preferences] paths in
+            let unique = Set(paths.map { $0.resolvingSymlinksInPath() })
             let sorted = unique.sorted { $0.path.localizedStandardCompare($1.path) == .orderedAscending }
             let client = GitClient(runner: GitProcessRunner(executablePath: preferences.gitExecutablePath))
             return try await client.dashboardRepositories(at: sorted)
@@ -402,6 +432,11 @@ final class AppDelegate: NSObject, NSApplicationDelegate {
 
     func applicationDidBecomeActive(_ notification: Notification) {
         AppSession.current?.refreshVisibleRepositoriesOnActivation()
+        AppSession.current?.loadDashboard()
+    }
+
+    func applicationDidResignActive(_ notification: Notification) {
+        AppSession.current?.dashboard.invalidate()
     }
 
     func applicationShouldTerminate(_ sender: NSApplication) -> NSApplication.TerminateReply {
@@ -529,11 +564,11 @@ private struct GitTreesCommands: Commands {
 
         CommandGroup(after: .toolbar) {
             Button("Refresh") {
-                if session.dashboardHasFocus { session.loadDashboard(preferences: preferences, refresh: true) }
+                if session.dashboardHasFocus { session.loadDashboard(refresh: true) }
                 else { service?.refresh() }
             }
                 .keyboardShortcut(session.dashboardHasFocus ? nil : KeyboardShortcut("r", modifiers: .command))
-                .disabled(session.dashboardHasFocus ? session.dashboard.isScanning : service?.repository == nil)
+            .disabled(!session.dashboardHasFocus && service?.repository == nil)
         }
 
         CommandGroup(after: .sidebar) {

@@ -102,6 +102,8 @@ public struct NewWorkspaceRequest: Sendable, Equatable {
 @Observable
 public final class RepositoryService {
 
+    @ObservationIgnored package var onDashboardRepositoryChange: (() -> Void)?
+
     // MARK: - State
 
     public private(set) var repository: Repository?
@@ -1080,7 +1082,7 @@ public final class RepositoryService {
 
         // `withOperation` wraps a failure as nil, so the nested optional here is
         // "operation failed" outside and "worktree not found afterwards" inside.
-        let created: Worktree?? = await withOperation(label: "Creating worktree…") { [client] in
+        let created: Worktree?? = await withOperation(label: "Creating worktree…", affectsDashboard: true) { [client] in
             try await Self.addWorktree(request, in: repository, using: client)
         } onFailure: { error in
             PresentableError(title: "Could Not Create Worktree", error: error)
@@ -1142,7 +1144,7 @@ public final class RepositoryService {
             : "Moving changes to new worktree…"
         let keepInSource = request.uncommittedChanges == .copy
 
-        let created: Worktree?? = await withOperation(label: label, worktree: source) { [client] in
+        let created: Worktree?? = await withOperation(label: label, worktree: source, affectsDashboard: true) { [client] in
             let repositoryDirectory = repository.commandDirectory
 
             guard let stash = try await client.stashPushForTransfer(
@@ -1272,7 +1274,7 @@ public final class RepositoryService {
         }
         defer { release(worktree) }
 
-        let succeeded = await withOperation(label: "Removing worktree…", worktree: worktree) { [client] in
+        let succeeded = await withOperation(label: "Removing worktree…", worktree: worktree, affectsDashboard: true) { [client] in
             try await client.removeWorktree(
                 repository: repository.commandDirectory,
                 path: worktree.path,
@@ -1316,7 +1318,7 @@ public final class RepositoryService {
 
     public func pruneWorktrees() async {
         guard let repository else { return }
-        _ = await withOperation(label: "Pruning worktrees…") { [client] in
+        _ = await withOperation(label: "Pruning worktrees…", affectsDashboard: true) { [client] in
             try await client.pruneWorktrees(repository: repository.commandDirectory)
         } onFailure: { error in
             PresentableError(title: "Could Not Prune Worktrees", error: error)
@@ -1381,7 +1383,7 @@ public final class RepositoryService {
         guard let repository, canCreateBranch(in: worktree), claim(worktree) else { return false }
         defer { release(worktree) }
 
-        return await withOperation(label: "Creating branch…", worktree: worktree) { [client] in
+        return await withOperation(label: "Creating branch…", worktree: worktree, affectsDashboard: true) { [client] in
             do {
                 try await client.createAndCheckoutBranch(worktree: worktree.path, name: name)
                 return nil as PresentableError?
@@ -1442,7 +1444,7 @@ public final class RepositoryService {
 
         let mode = suggestedWorktreeMode(for: branch)
 
-        _ = await withOperation(label: "Checking out \(branch.name)…", worktree: worktree) { [client] in
+        _ = await withOperation(label: "Checking out \(branch.name)…", worktree: worktree, affectsDashboard: true) { [client] in
             if branch.kind == .local {
                 try await client.checkout(worktree: worktree.path, branch: branch.name)
             } else if case .newBranch(let name, let remoteRef) = mode, !name.isEmpty {
@@ -1476,7 +1478,7 @@ public final class RepositoryService {
         guard let worktree = selectedWorktree, !changes.isEmpty else { return }
         // A rename's old path must be staged too, or the deletion is left behind.
         let paths = changes.flatMap { $0.pathsForIndexAction(status: $0.worktreeStatus) }
-        _ = await withOperation(label: "Staging…", worktree: worktree) { [client] in
+        _ = await withOperation(label: "Staging…", worktree: worktree, affectsDashboard: true) { [client] in
             try await client.stage(worktree: worktree.path, paths: paths)
         } onFailure: { error in
             PresentableError(title: "Could Not Stage Changes", error: error)
@@ -1488,7 +1490,7 @@ public final class RepositoryService {
     public func unstage(_ changes: [FileChange]) async {
         guard let worktree = selectedWorktree, !changes.isEmpty else { return }
         let paths = changes.flatMap { $0.pathsForIndexAction(status: $0.indexStatus) }
-        _ = await withOperation(label: "Unstaging…", worktree: worktree) { [client] in
+        _ = await withOperation(label: "Unstaging…", worktree: worktree, affectsDashboard: true) { [client] in
             try await client.unstage(worktree: worktree.path, paths: paths)
         } onFailure: { error in
             PresentableError(title: "Could Not Unstage Changes", error: error)
@@ -1520,7 +1522,11 @@ public final class RepositoryService {
         guard let worktree = selectedWorktree, worktree.path == assessment.worktree,
               worktree.branchRef == assessment.currentRef else { throw GitAssistError.stale }
         guard claim(worktree) else { throw GitError.operationInProgress(path: worktree.id) }
-        defer { release(worktree); refreshSelectedWorktree() }
+        defer {
+            release(worktree)
+            refreshSelectedWorktree()
+            onDashboardRepositoryChange?()
+        }
         lastOperationOutput = try await client.fastForward(assessment)
         await reload()
     }
@@ -1538,7 +1544,11 @@ public final class RepositoryService {
             throw GitAssistError.stale
         }
         guard claim(worktree) else { throw GitError.operationInProgress(path: worktree.id) }
-        defer { release(worktree); refreshSelectedWorktree() }
+        defer {
+            release(worktree)
+            refreshSelectedWorktree()
+            onDashboardRepositoryChange?()
+        }
         try await client.applyConflictProposal(proposal)
     }
 
@@ -1563,7 +1573,7 @@ public final class RepositoryService {
         guard !conflicted.isEmpty else { return }
         let paths = conflicted.map(\.path)
 
-        _ = await withOperation(label: "Resolving…", worktree: worktree) { [client] in
+        _ = await withOperation(label: "Resolving…", worktree: worktree, affectsDashboard: true) { [client] in
             let operation = try await client.inProgressOperation(worktree: worktree.path)
             let side: GitClient.ConflictSide
             switch (choice, operation) {
@@ -1589,7 +1599,7 @@ public final class RepositoryService {
         let paths = changes.filter(\.isConflicted).map(\.path)
         guard !paths.isEmpty else { return }
 
-        _ = await withOperation(label: "Restoring…", worktree: worktree) { [client] in
+        _ = await withOperation(label: "Restoring…", worktree: worktree, affectsDashboard: true) { [client] in
             for path in paths {
                 try await client.discardConflict(worktree: worktree.path, path: path)
             }
@@ -1604,7 +1614,7 @@ public final class RepositoryService {
     /// was before it began. Only meaningful while `mergeOperation` is not `.none`.
     public func abortMerge() async {
         guard let worktree = selectedWorktree else { return }
-        _ = await withOperation(label: "Aborting…", worktree: worktree) { [client] in
+        _ = await withOperation(label: "Aborting…", worktree: worktree, affectsDashboard: true) { [client] in
             let operation = try await client.inProgressOperation(worktree: worktree.path)
             guard operation != .none else {
                 throw GitError.unexpectedOutput(
@@ -1652,7 +1662,7 @@ public final class RepositoryService {
         guard let worktree = selectedWorktree, claim(worktree) else { return }
         defer { release(worktree) }
         let session = repositorySession
-        let output = await withOperation(label: label, worktree: worktree) { [client] in
+        let output = await withOperation(label: label, worktree: worktree, affectsDashboard: true) { [client] in
             let operation = try await client.inProgressOperation(worktree: worktree.path)
             guard operation == .rebase else {
                 throw GitError.unexpectedOutput(
@@ -1682,7 +1692,7 @@ public final class RepositoryService {
     /// simply gone — so callers confirm first.
     public func discardChanges(_ changes: [FileChange]) async {
         guard let worktree = selectedWorktree, !changes.isEmpty else { return }
-        _ = await withOperation(label: "Discarding changes…", worktree: worktree) { [client] in
+        _ = await withOperation(label: "Discarding changes…", worktree: worktree, affectsDashboard: true) { [client] in
             try await client.discardChanges(worktree: worktree.path, changes: changes)
         } onFailure: { error in
             PresentableError(title: "Could Not Discard Changes", error: error)
@@ -1701,7 +1711,7 @@ public final class RepositoryService {
     /// corrected and committed again. Nothing is lost.
     public func undoLastCommit() async {
         guard let worktree = selectedWorktree else { return }
-        _ = await withOperation(label: "Undoing last commit…", worktree: worktree) { [client] in
+        _ = await withOperation(label: "Undoing last commit…", worktree: worktree, affectsDashboard: true) { [client] in
             try await client.undoLastCommit(worktree: worktree.path)
         } onFailure: { error in
             PresentableError(title: "Could Not Undo the Last Commit", error: error)
@@ -1797,7 +1807,8 @@ public final class RepositoryService {
 
         let added = await withOperation(
             label: "Updating \(destination.displayName)…",
-            worktree: selectedWorktree
+            worktree: selectedWorktree,
+            affectsDashboard: true
         ) {
             var added = false
             for pattern in wanted {
@@ -1910,7 +1921,8 @@ public final class RepositoryService {
 
         let output = await withOperation(
             label: amend ? "Amending…" : "Committing…",
-            worktree: worktree
+            worktree: worktree,
+            affectsDashboard: true
         ) { [client] in
             try await client.commit(worktree: worktree.path, message: trimmed, amend: amend)
         } onFailure: { error in
@@ -2018,7 +2030,7 @@ public final class RepositoryService {
 
     public func pull(strategy: GitClient.PullStrategy = .merge) async {
         guard let worktree = selectedWorktree, let plan = await pullPlan(for: worktree) else { return }
-        await runRemoteOperation(label: "Pulling…", title: "Pull Failed") { [client] worktree in
+        await runRemoteOperation(label: "Pulling…", title: "Pull Failed", affectsDashboard: true) { [client] worktree in
             try await client.pull(worktree: worktree.path, plan: plan, strategy: strategy)
         }
     }
@@ -2063,7 +2075,8 @@ public final class RepositoryService {
               let currentRef = selectedWorktree?.branchRef else { return }
         await runRemoteOperation(
             label: "Merging \(branch.name) into \(current)…",
-            title: "Could Not Merge \(branch.name) into \(current)"
+            title: "Could Not Merge \(branch.name) into \(current)",
+            affectsDashboard: true
         ) { [client] worktree in
             try await client.merge(
                 worktree: worktree.path,
@@ -2082,7 +2095,8 @@ public final class RepositoryService {
               let currentRef = selectedWorktree?.branchRef else { return }
         await runRemoteOperation(
             label: "Rebasing \(current) onto \(branch.name)…",
-            title: "Could Not Rebase \(current) onto \(branch.name)"
+            title: "Could Not Rebase \(current) onto \(branch.name)",
+            affectsDashboard: true
         ) { [client] worktree in
             try await client.rebase(worktree: worktree.path, currentRef: currentRef, onto: branch.refName)
         }
@@ -2094,7 +2108,8 @@ public final class RepositoryService {
               base.commitsBehindRemoteUpstream != nil, let upstream = base.upstreamName else { return }
         await runRemoteOperation(
             label: "Fetching \(upstream) and rebasing \(current)…",
-            title: "Could Not Fetch and Rebase onto \(upstream)"
+            title: "Could Not Fetch and Rebase onto \(upstream)",
+            affectsDashboard: true
         ) { [client] worktree in
             try await client.fetchAndRebase(worktree: worktree.path, currentRef: currentRef, base: base)
         }
@@ -2134,7 +2149,8 @@ public final class RepositoryService {
 
         let outcome = await withOperation(
             label: "Stashing, pulling and re-applying…",
-            worktree: worktree
+            worktree: worktree,
+            affectsDashboard: true
         ) { [client] () -> StashPullOutcome in
             let path = worktree.path
 
@@ -2294,7 +2310,7 @@ public final class RepositoryService {
         let trimmed = message.trimmingCharacters(in: .whitespacesAndNewlines)
         let finalMessage = trimmed.isEmpty ? suggestedStashMessage : trimmed
 
-        let created: String?? = await withOperation(label: "Stashing…", worktree: worktree) { [client] in
+        let created: String?? = await withOperation(label: "Stashing…", worktree: worktree, affectsDashboard: true) { [client] in
             try await client.stashPush(
                 worktree: worktree.path,
                 message: finalMessage,
@@ -2351,7 +2367,7 @@ public final class RepositoryService {
 
         enum ApplyOutcome: Sendable { case clean, recovery(PresentableError) }
 
-        let outcome = await withOperation(label: "Applying stash…", worktree: worktree) { [client] () -> ApplyOutcome in
+        let outcome = await withOperation(label: "Applying stash…", worktree: worktree, affectsDashboard: true) { [client] () -> ApplyOutcome in
             try Task.checkCancellation()
             do {
                 try await client.stashApply(worktree: worktree.path, stash: stash.commit, restoringIndex: false)
@@ -2389,7 +2405,8 @@ public final class RepositoryService {
         autoFetchTask?.cancel()
 
         let restored: Worktree?? = await withOperation(
-            label: "Restoring stash in new worktree…"
+            label: "Restoring stash in new worktree…",
+            affectsDashboard: true
         ) { [client] () -> PresentableError? in
             let directory = repository.commandDirectory
             guard try await client.stashSelector(repository: directory, forCommit: stash.commit) != nil else {
@@ -2496,13 +2513,14 @@ public final class RepositoryService {
     private func runRemoteOperation(
         label: String,
         title: String,
+        affectsDashboard: Bool = false,
         _ body: @escaping @Sendable (Worktree) async throws -> String
     ) async {
         guard let worktree = selectedWorktree, worktree.isWorkingCopyAvailable else { return }
         guard claim(worktree) else { return }
         defer { release(worktree) }
 
-        let output = await withOperation(label: label, worktree: worktree) {
+        let output = await withOperation(label: label, worktree: worktree, affectsDashboard: affectsDashboard) {
             try await body(worktree)
         } onFailure: { error in
             PresentableError(title: title, error: error)
@@ -2613,6 +2631,7 @@ public final class RepositoryService {
     private func withOperation<T, R>(
         label: String,
         worktree: Worktree? = nil,
+        affectsDashboard: Bool = false,
         _ body: @escaping @Sendable () async throws -> T,
         onFailure: (Error) -> PresentableError,
         thenReturning finish: (T) async -> R
@@ -2621,6 +2640,8 @@ public final class RepositoryService {
         activeOperation = operation
         defer {
             if activeOperation == operation { activeOperation = nil }
+            // A failed Git command can still change the checkout, for example in a conflicted merge.
+            if affectsDashboard { onDashboardRepositoryChange?() }
         }
         do {
             let value = try await body()
@@ -2638,11 +2659,13 @@ public final class RepositoryService {
     private func withOperation<R>(
         label: String,
         worktree: Worktree? = nil,
+        affectsDashboard: Bool = false,
         _ body: @escaping @Sendable () async throws -> Void,
         onFailure: (Error) -> PresentableError,
         thenReturning finish: () async -> R
     ) async -> R? {
-        await withOperation(label: label, worktree: worktree, body, onFailure: onFailure) { (_: Void) in
+        await withOperation(label: label, worktree: worktree, affectsDashboard: affectsDashboard,
+                            body, onFailure: onFailure) { (_: Void) in
             await finish()
         }
     }
