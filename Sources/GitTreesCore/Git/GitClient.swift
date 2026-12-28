@@ -1195,11 +1195,34 @@ public final class GitClient: Sendable {
         let sourceRef = head.trimmedStdout
         guard expectedBranchRef == nil || expectedBranchRef == sourceRef else { throw GitError.pushSelectionChanged }
         let target = try await pushDestination(worktree: worktree, sourceRef: sourceRef, remote: remote)
-        var arguments = ["push", "--no-follow-tags"]
+        var arguments = try await branchPushArguments(in: worktree)
         if setUpstream && !target.hasUpstream { arguments.append("--set-upstream") }
         arguments += ["--", target.remote, "\(sourceRef):\(target.ref)"]
         let result = try await run(arguments, in: worktree)
         return result.stdoutText + result.stderrText
+    }
+
+    func branchPushArguments(in worktree: URL) async throws -> [String] {
+        // Git applies both keys in config order. Pin the mode on the command so a
+        // config edit during the push cannot turn it into a submodule-only operation.
+        let settings = try await run([
+            "config", "--null", "--get-regexp", #"^(push\.recursesubmodules|submodule\.recurse)$"#
+        ], in: worktree, acceptableExitCodes: [0, 1])
+        let setting = settings.stdoutText.split(separator: "\0").last
+        let pushKey = "push.recursesubmodules\n"
+        let mode: String
+        if let setting, setting.hasPrefix(pushKey) {
+            let configured = String(setting.dropFirst(pushKey.count))
+            // Check that submodule commits are available before publishing the branch.
+            mode = configured == "only" ? "check" : configured
+        } else if setting?.hasPrefix("submodule.recurse") == true {
+            let recurse = try await run(["config", "--type=bool", "--get", "submodule.recurse"],
+                                        in: worktree, acceptableExitCodes: [0, 1])
+            mode = recurse.trimmedStdout == "true" ? "on-demand" : "no"
+        } else {
+            mode = "no"
+        }
+        return ["push", "--no-follow-tags", "--recurse-submodules=\(mode)"]
     }
 
     private func defaultPushRemote(worktree: URL, branch: String, trackingRemote: String?) async throws -> String {

@@ -60,6 +60,7 @@ extension GitClient {
 
     func forcePush(_ plan: ForcePushPlan) async throws -> String {
         let worktree = plan.worktree
+        let arguments = try await branchPushArguments(in: worktree)
         let current = try await run(["symbolic-ref", "--quiet", "HEAD"], in: worktree,
                                     acceptableExitCodes: [0, 1]).trimmedStdout
         guard current == plan.sourceRef,
@@ -67,8 +68,7 @@ extension GitClient {
               try await pushURLs(remote: plan.remote, in: worktree) == [plan.pushURL] else {
             throw GitError.forcePushSelectionChanged
         }
-        let result = try await run([
-            "push", "--no-follow-tags",
+        let result = try await run(arguments + [
             "--force-with-lease=\(plan.destinationRef):\(plan.expectedCommit)",
             "--", plan.remote, "\(plan.sourceCommit):\(plan.destinationRef)"
         ], in: worktree)
