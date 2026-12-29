@@ -90,6 +90,11 @@ struct StashPullTests {
             try await git(["config", "pull.rebase", "false"], in: directory)
         }
 
+        func enableAutostash() async throws {
+            try await git(["config", "merge.autostash", "true"], in: work)
+            try await git(["config", "rebase.autostash", "true"], in: work)
+        }
+
         func write(_ contents: String, to relativePath: String) throws {
             try contents.write(
                 to: work.appendingPathComponent(relativePath),
@@ -194,11 +199,13 @@ struct StashPullTests {
         }
     }
 
-    @Test("a non-overlapping local edit is stashed, the pull lands, and the edit re-applies")
-    func cleanReapply() async throws {
+    @Test("explicit Stash & Pull restores a non-overlapping edit with autostash configured",
+          arguments: GitClient.PullStrategy.allCases)
+    func cleanReapply(strategy: GitClient.PullStrategy) async throws {
         let fixture = try await Fixture()
         defer { fixture.cleanUp() }
 
+        try await fixture.enableAutostash()
         try await fixture.pushRemoteChange(line3: "REMOTE-line3")
         // The behind count is what the commit banner reads.
         try await fixture.waitUntil { fixture.service.status.behind == 1 }
@@ -206,7 +213,7 @@ struct StashPullTests {
         try fixture.localEdit(line1: "LOCAL-line1")
         try await fixture.settle()
 
-        await fixture.service.stashPullAndReapply()
+        await fixture.service.stashPullAndReapply(strategy: strategy)
         try await fixture.settle()
         try await fixture.waitUntil { fixture.service.status.behind == 0 }
 
@@ -220,16 +227,18 @@ struct StashPullTests {
         #expect(fixture.service.status.behind == 0)
     }
 
-    @Test("an overlapping edit is re-applied with conflicts, and the stash is preserved")
-    func conflictingReapply() async throws {
+    @Test("explicit Stash & Pull reports re-apply conflicts and retains the stash with autostash configured",
+          arguments: GitClient.PullStrategy.allCases)
+    func conflictingReapply(strategy: GitClient.PullStrategy) async throws {
         let fixture = try await Fixture()
         defer { fixture.cleanUp() }
 
+        try await fixture.enableAutostash()
         try await fixture.pushRemoteChange(line3: "REMOTE-line3")
         try fixture.localEdit(line3: "LOCAL-line3")
         try await fixture.settle()
 
-        await fixture.service.stashPullAndReapply()
+        await fixture.service.stashPullAndReapply(strategy: strategy)
         try await fixture.settle()
         try await fixture.waitUntil { !fixture.service.status.conflicts.isEmpty }
 
@@ -471,6 +480,32 @@ struct StashPullTests {
     }
 
     // MARK: - Reconcile strategy
+
+    @Test("plain Pull reports overlapping edits without invoking configured autostash",
+          arguments: GitClient.PullStrategy.allCases)
+    func pullPreservesLocalEditsWithAutostashConfigured(strategy: GitClient.PullStrategy) async throws {
+        let fixture = try await Fixture()
+        defer { fixture.cleanUp() }
+
+        try await fixture.enableAutostash()
+        try await fixture.pushRemoteChange(line3: "REMOTE-line3")
+        let originalHead = try await fixture.git(["rev-parse", "HEAD"], in: fixture.work)
+        try fixture.localEdit(line1: "STAGED-line1")
+        try await fixture.git(["add", "--", "file.txt"], in: fixture.work)
+        try fixture.localEdit(line1: "STAGED-line1", line3: "LOCAL-line3")
+
+        await fixture.service.pull(strategy: strategy)
+
+        let error = try #require(fixture.service.lastError)
+        #expect(error.title == "Pull Failed")
+        #expect(error.diagnosticText.contains("changes"))
+        #expect(fixture.service.lastOperationOutput == nil)
+        #expect(try await fixture.git(["rev-parse", "HEAD"], in: fixture.work) == originalHead)
+        #expect(try await fixture.git(["show", ":file.txt"], in: fixture.work) == "STAGED-line1\nline2\nline3")
+        #expect(try fixture.fileContents() == "STAGED-line1\nline2\nLOCAL-line3\n")
+        #expect(try await fixture.git(["ls-files", "--unmerged"], in: fixture.work).isEmpty)
+        #expect(try await fixture.stashCount() == 0)
+    }
 
     @Test("a merge pull reconciles divergent branches even with no pull.rebase configured")
     func mergePullOnDivergenceWithoutConfig() async throws {

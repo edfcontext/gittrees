@@ -1085,7 +1085,9 @@ public final class GitClient: Sendable {
             try await setUpstream(worktree: worktree, branch: branch, to: upstream)
         }
         var arguments = strategy == .rebase ? ["-c", "rebase.updateRefs=false"] : []
-        arguments += ["pull", strategy.flag, "--", plan.remote, plan.sourceRef]
+        // An implicit autostash can conflict on re-apply after Git reports a successful pull.
+        // Stash & Pull manages the stash and reports re-apply failures itself.
+        arguments += ["pull", strategy.flag, "--no-autostash", "--", plan.remote, plan.sourceRef]
         try await requireCurrentBranch(plan.currentRef, in: worktree)
         let result = try await run(arguments, in: worktree)
         return result.stdoutText + result.stderrText
@@ -1103,7 +1105,7 @@ public final class GitClient: Sendable {
     /// or local changes that would be overwritten — is still reported rather than silently
     /// mistaken for a conflict.
     public func merge(worktree: URL, currentRef: String, ref: String, noFastForward: Bool = false) async throws -> String {
-        var arguments = ["merge"]
+        var arguments = ["merge", "--no-autostash"]
         if noFastForward { arguments.append("--no-ff") }
         arguments.append(ref)
         try await requireCurrentBranch(currentRef, in: worktree)

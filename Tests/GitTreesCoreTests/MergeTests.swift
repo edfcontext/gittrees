@@ -171,6 +171,29 @@ struct MergeTests {
         #expect(fixture.service.mergeOperation == .none)
     }
 
+    @Test("Merge reports overlapping edits without invoking configured autostash", arguments: [false, true])
+    func mergePreservesLocalEditsWithAutostashConfigured(noFastForward: Bool) async throws {
+        let fixture = try await Fixture()
+        defer { fixture.cleanUp() }
+        try await fixture.branchChangingFile("feature", contents: "line1\nline2\nFEATURE-3\n")
+        let feature = try #require(fixture.branch(named: "feature"))
+        let originalHead = try await fixture.git(["rev-parse", "HEAD"], in: fixture.work)
+        try await fixture.git(["config", "merge.autostash", "true"], in: fixture.work)
+        let localEdit = "line1\nline2\nLOCAL-3\n"
+        try fixture.write(localEdit, to: "file.txt")
+
+        await fixture.service.merge(feature, noFastForward: noFastForward)
+
+        let error = try #require(fixture.service.lastError)
+        #expect(error.title == "Could Not Merge feature into main")
+        #expect(error.diagnosticText.contains("changes"))
+        #expect(fixture.service.lastOperationOutput == nil)
+        #expect(try await fixture.git(["rev-parse", "HEAD"], in: fixture.work) == originalHead)
+        #expect(try fixture.fileContents() == localEdit)
+        #expect(try await fixture.git(["ls-files", "--unmerged"], in: fixture.work).isEmpty)
+        #expect(try await fixture.git(["stash", "list"], in: fixture.work).isEmpty)
+    }
+
     @Test("a conflicting merge surfaces the conflicted files and an abortable merge")
     func conflictingMergeSurfacesFiles() async throws {
         let fixture = try await Fixture()
